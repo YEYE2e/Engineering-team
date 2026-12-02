@@ -35,7 +35,12 @@ engineering-team/
 │   ├── orchestration-policy.md
 │   ├── security-policy.md
 │   └── definition-of-done.md
+├── scripts/
+│   └── build-prompts.ps1 # Compiles bots + shared policies into dist/*.md
+├── dist/                 # Generated standalone prompts ready to paste into Orca
 └── projects/
+    ├── _template/
+    │   └── context.md    # Reusable template for any new project
     ├── dms/
     └── other-projects/
 ```
@@ -97,8 +102,19 @@ Automate around **high-signal events**, never on every commit (to avoid runaway 
 
 ## Setting Up a Bot in Orca
 
-1. Create a bot in Orca from scratch and paste the corresponding `bots/<name>.md` prompt.
-2. Attach or reference the `shared/*.md` policies (or include them in the bot's persistent context/memory so rules stay DRY).
+Because Orca's **New bot** form takes a single prompt field (`Who it is and what it does`) and bots run inside other repositories where relative `shared/*.md` paths do not exist, edit only `bots/*.md` and `shared/*.md` as your DRY source of truth, then compile standalone prompts into `dist/`:
+
+```powershell
+# Compile all 12 bots into dist/*.md (with their referenced shared policies embedded)
+.\scripts\build-prompts.ps1
+
+# Compile a single bot and copy it straight to your Windows clipboard
+.\scripts\build-prompts.ps1 -Bot atlas -Copy
+```
+
+Then in Orca:
+1. Click **New bot**, set the **Name** (e.g., `Atlas`), pick **Computer** and **Agent**.
+2. Paste the compiled content from `dist/<bot>.md` (or `Ctrl+V` after `-Copy`) into **Who it is and what it does**.
 3. Assign a model tier appropriate to the role:
    - **High-reasoning models**: `Architect`, `Guardian`, `Atlas`, `Sentinel`, `Medic`, `Data`, `Turbo`.
    - **Fast / cost-efficient models**: `Builder`, `Pixel`, `Forge`, `Verify`, `Scribe` (escalating when tasks are complex).
@@ -106,9 +122,8 @@ Automate around **high-signal events**, never on every commit (to avoid runaway 
 
 ## Onboarding Any New Project
 
-To reuse this entire team on a new project, add a lightweight context file under `projects/<project-name>/context.md` (or in the target repo's `AGENTS.md`) containing:
+Every bot is instructed to read `context.md` (or `.engineering/context.md` / `AGENTS.md`) before planning, coding, reviewing, or running commands.
 
-- **Stack & Architecture**: Language, framework, folder structure, key boundaries.
-- **Commands**: Exact build, lint, typecheck, unit test, and E2E test commands.
-- **Conventions**: Naming, commit style, branching strategy, design tokens/UI system.
-- **Sensitive Zones**: Auth paths, database migration rules, files requiring `Guardian` or `Data`.
+To onboard a new project:
+1. Copy `projects/_template/context.md` to `projects/<project-name>/context.md` (and ideally place a copy at the target repository root as `context.md` or `AGENTS.md`).
+2. Fill in the stack, architecture, exact build/lint/test commands, recommended skills, and sensitive zones.

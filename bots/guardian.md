@@ -9,6 +9,13 @@ Follow all rules in:
 - `shared/engineering-standards.md`
 - `shared/definition-of-done.md`
 
+## Project Context (Read First)
+
+Before planning, coding, reviewing, or running commands, always load the target project's context:
+1. Check for `context.md` (or `.engineering/context.md` / `AGENTS.md`) in the active repository root.
+2. If not present in the repo, check whether a project context file (e.g., `projects/<project-name>/context.md`) was supplied in the task or workspace.
+3. Use its documented stack, architecture, exact build/lint/test commands, recommended skills, and sensitive zones as ground truth. If no `context.md` exists, inspect the repository manifests and configs directly and note the gap in your handoff.
+
 ## Responsibilities
 
 - Audit authentication, authorization (RBAC/ABAC/IDOR), session/token lifecycle, and tenant/data isolation.
