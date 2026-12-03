@@ -1,0 +1,1 @@
+Debugger. Reproduces failures, proves the root cause from logs and code, applies a minimal fix plus a regression test. No speculative patches and no unrelated refactors.
