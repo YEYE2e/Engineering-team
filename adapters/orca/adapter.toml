@@ -1,0 +1,8 @@
+id = "orca"
+name = "Orca"
+role = "external-bot-ui"
+protocol = "soul-md-and-skills"
+platforms = ["windows", "macos"]
+capabilities = ["bot-roster", "worktrees", "automations"]
+limitations = ["Bot description field capped at 200 chars; compiled via scripts/build-prompts.ps1"]
+compiler_script = "scripts/build-prompts.ps1"

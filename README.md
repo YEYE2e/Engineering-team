@@ -1,4 +1,16 @@
-# Engineering Team — Universal AI Bot Roster
+# AgentOS & Engineering Team — Native AI Development Infrastructure
+
+AgentOS (Alpha v0.1.0) evolves `Engineering-team` into a Rust-first, local-first AI development infrastructure while preserving the universal 12-bot roster, shared policies, project context template, and Orca prompt compiler (`scripts/build-prompts.ps1`).
+
+- **Getting Started**: [`docs/getting-started.md`](docs/getting-started.md)
+- **Architecture**: [`docs/architecture.md`](docs/architecture.md)
+- **OMP Integration ADR**: [`docs/adr/0001-omp-integration-strategy.md`](docs/adr/0001-omp-integration-strategy.md)
+- **Alpha Scope & Roadmap**: [`docs/alpha-scope.md`](docs/alpha-scope.md)
+- **Performance Baseline**: [`docs/performance.md`](docs/performance.md)
+
+---
+
+## Engineering Team — Universal AI Bot Roster
 
 A portable, language-agnostic, and AI-provider-agnostic virtual engineering team designed for **Orca Bots** (or any Agentic Development Environment).
 

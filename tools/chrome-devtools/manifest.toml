@@ -1,0 +1,17 @@
+id = "chrome-devtools"
+name = "Chrome DevTools MCP"
+category = "browser-debugging"
+description = "Browser debugging, accessibility, cookie, and LCP inspection loaded on demand"
+repository = "https://github.com/ChromeDevTools/chrome-devtools-mcp"
+license = "Apache-2.0"
+platforms = ["windows", "macos", "linux"]
+dependencies = ["node"]
+target_version = "plugin"
+observed_version = "plugin"
+install_hint = "Configured as Antigravity plugin under ~/.gemini/config/plugins/chrome-devtools-plugin"
+detect_commands = []
+version_args = []
+integrations = ["antigravity"]
+update_policy = "plugin-managed"
+permissions = "browser-on-demand"
+enabled = true

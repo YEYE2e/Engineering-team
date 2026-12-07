@@ -1,0 +1,17 @@
+id = "playwright"
+name = "Playwright CLI"
+category = "browser-automation"
+description = "Browser automation and E2E UI verification loaded on demand for web/frontend tasks"
+repository = "https://github.com/microsoft/playwright-cli"
+license = "Apache-2.0"
+platforms = ["windows", "macos", "linux"]
+dependencies = ["node", "npm"]
+target_version = "0.1.22"
+observed_version = "0.1.22"
+install_hint = "npm install -g @playwright/cli"
+detect_commands = ["playwright-cli"]
+version_args = ["--version"]
+integrations = ["antigravity", "omp", "codex"]
+update_policy = "manual-pinned"
+permissions = "browser-on-demand"
+enabled = true

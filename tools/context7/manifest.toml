@@ -1,0 +1,17 @@
+id = "context7"
+name = "Context7"
+category = "documentation-mcp"
+description = "Up-to-date library and framework documentation MCP server"
+repository = "https://mcp.context7.com/mcp"
+license = "Remote-Service"
+platforms = ["windows", "macos", "linux"]
+dependencies = []
+target_version = "http-mcp"
+observed_version = "http-mcp"
+install_hint = "Configure HTTP MCP https://mcp.context7.com/mcp in ~/.omp/agent/mcp.json"
+detect_commands = []
+version_args = []
+integrations = ["antigravity", "omp"]
+update_policy = "remote-http"
+permissions = "network-read-only"
+enabled = true

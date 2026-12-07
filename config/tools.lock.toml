@@ -1,0 +1,43 @@
+# Pinned Tool Versions & Provenance
+
+[tools.rtk]
+target_version = "0.44.2"
+observed_version = "0.44.2"
+repository = "https://github.com/rtk-ai/rtk"
+license = "Apache-2.0"
+
+[tools.graphify]
+target_version = "0.9.96"
+observed_version = "0.9.96"
+repository = "https://pypi.org/project/graphifyy/"
+license = "MIT"
+
+[tools.ripgrep]
+target_version = "16.0.0"
+observed_version = "16.0.0"
+repository = "https://github.com/BurntSushi/ripgrep"
+license = "Unlicense/MIT"
+
+[tools.agy-fast]
+target_version = "0.3.4"
+observed_version = "0.3.4"
+repository = "https://github.com/INK-Q/agy-fast.git"
+license = "MIT"
+
+[tools.context7]
+target_version = "http-mcp"
+observed_version = "http-mcp"
+repository = "https://mcp.context7.com/mcp"
+license = "Remote-Service"
+
+[tools.playwright]
+target_version = "0.1.22"
+observed_version = "0.1.22"
+repository = "https://github.com/microsoft/playwright-cli"
+license = "Apache-2.0"
+
+[tools.chrome-devtools]
+target_version = "plugin"
+observed_version = "plugin"
+repository = "https://github.com/ChromeDevTools/chrome-devtools-mcp"
+license = "Apache-2.0"

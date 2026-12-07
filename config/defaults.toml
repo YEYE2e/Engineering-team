@@ -1,0 +1,19 @@
+[general]
+default_profile = "balanced"
+
+[context]
+progressive_loading = true
+max_global_instruction_bytes = 4096
+
+[execution]
+max_parallel_workers = 2
+max_retries = 2
+checkpoint_after_task = true
+
+[security]
+auto_merge = false
+auto_deploy = false
+paid_overage = false
+
+[runtime]
+preferred = "omp"

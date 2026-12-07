@@ -1,0 +1,7 @@
+[profile]
+name = "fullstack"
+kind = "domain"
+description = "End-to-end features spanning backend APIs, database schemas, and frontend UI"
+recommended_skills = ["agent-optimization", "context-management", "orchestrate", "quality-assurance"]
+recommended_tools = ["rtk", "ripgrep", "graphify", "context7", "playwright"]
+recommended_agents = ["atlas", "architect", "builder", "pixel", "data", "sentinel", "verify"]

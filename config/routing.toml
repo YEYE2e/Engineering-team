@@ -1,0 +1,26 @@
+# Deterministic Role-to-Tier & Harness Routing
+
+[roles.planner]
+preferred_tier = "advanced"
+preferred_harness = "antigravity"
+fallback_harnesses = ["omp", "codex"]
+
+[roles.orchestrator]
+preferred_tier = "advanced"
+preferred_harness = "antigravity"
+fallback_harnesses = ["omp"]
+
+[roles.worker]
+preferred_tier = "standard"
+preferred_harness = "commandcode"
+fallback_harnesses = ["omp", "codex"]
+
+[roles.reviewer]
+preferred_tier = "advanced"
+preferred_harness = "codex"
+fallback_harnesses = ["omp"]
+
+[roles.explorer]
+preferred_tier = "fast"
+preferred_harness = "omp"
+fallback_harnesses = ["commandcode"]

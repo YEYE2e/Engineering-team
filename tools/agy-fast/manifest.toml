@@ -1,0 +1,17 @@
+id = "agy-fast"
+name = "agy-fast"
+category = "mcp-optimization"
+description = "Batched search, outline, slice reading, atomic edits, and concurrent checks for Antigravity"
+repository = "https://github.com/INK-Q/agy-fast.git"
+license = "MIT"
+platforms = ["windows", "macos", "linux"]
+dependencies = ["node"]
+target_version = "0.3.4"
+observed_version = "0.3.4"
+install_hint = "Configured as Antigravity plugin under ~/.gemini/config/plugins/agy-fast"
+detect_commands = []
+version_args = []
+integrations = ["antigravity"]
+update_policy = "plugin-managed"
+permissions = "workspace-read-write"
+enabled = true

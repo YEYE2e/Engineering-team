@@ -1,0 +1,14 @@
+[profile]
+name = "economy"
+kind = "execution"
+description = "Prioritize fast/low-cost workers with minimal concurrency and strict limits"
+
+[execution]
+max_parallel_workers = 1
+max_retries = 1
+checkpoint_after_task = true
+
+[routing]
+planner_tier = "standard"
+worker_tier = "fast"
+reviewer_tier = "standard"

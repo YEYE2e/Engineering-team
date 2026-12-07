@@ -1,0 +1,29 @@
+# Execution Budgets per Profile
+
+[budgets.economy]
+max_parallel_workers = 1
+max_retries = 1
+max_time_secs = 300
+max_cost_usd = 0.0
+paid_overage = false
+
+[budgets.balanced]
+max_parallel_workers = 2
+max_retries = 2
+max_time_secs = 900
+max_cost_usd = 0.0
+paid_overage = false
+
+[budgets.quality]
+max_parallel_workers = 2
+max_retries = 2
+max_time_secs = 1800
+max_cost_usd = 0.0
+paid_overage = false
+
+[budgets.endurance]
+max_parallel_workers = 2
+max_retries = 3
+max_time_secs = 3600
+max_cost_usd = 0.0
+paid_overage = false

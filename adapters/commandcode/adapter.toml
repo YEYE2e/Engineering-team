@@ -1,0 +1,9 @@
+id = "commandcode"
+name = "Command Code"
+role = "economy-worker"
+protocol = "cli-headless-ndjson-and-acp"
+platforms = ["windows", "macos", "linux"]
+capabilities = ["headless-print", "json-stream", "acp", "worktrees", "max-turns", "resume"]
+limitations = ["On Windows, `cmd` resolves to system32\\cmd.exe; invoke `commandcode.cmd` or `command-code.cmd`"]
+windows_binaries = ["commandcode.cmd", "command-code.cmd", "cmdc.cmd"]
+unix_binaries = ["commandcode", "cmd"]

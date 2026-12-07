@@ -1,0 +1,5 @@
+[workflow]
+name = "review"
+description = "Read-only diff, architecture, and security audit"
+default_mode = "fast"
+steps = ["sentinel", "guardian"]

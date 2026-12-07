@@ -1,0 +1,8 @@
+id = "codex"
+name = "OpenAI Codex"
+role = "advanced-worker-and-reviewer"
+protocol = "cli-exec-json"
+platforms = ["windows", "macos", "linux"]
+capabilities = ["exec-json", "review", "mcp", "resume", "output-schema"]
+limitations = ["Uses subscription auth via `codex login`; do not extract private tokens"]
+binaries = ["codex", "codex.exe"]

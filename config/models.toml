@@ -1,0 +1,18 @@
+# Model Tiers & Capability Schema
+# Concrete model IDs are discovered dynamically from authorized provider CLIs (e.g., `omp models --json`).
+# Statuses: advertised | discovered | authorized | verified | unavailable | rate-limited
+
+[tiers.fast]
+description = "Searches, classification, documentation, simple localized edits"
+default_thinking = "low"
+max_context_hint = 128000
+
+[tiers.standard]
+description = "Normal feature implementation, unit tests, moderate debugging"
+default_thinking = "medium"
+max_context_hint = 256000
+
+[tiers.advanced]
+description = "Architecture, security audits, complex root-cause analysis, critical review"
+default_thinking = "high"
+max_context_hint = 256000

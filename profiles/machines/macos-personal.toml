@@ -1,0 +1,7 @@
+[profile]
+name = "macos-personal"
+kind = "machine"
+os = "macos"
+arch = "aarch64"
+shell = "zsh"
+notes = "macOS Apple Silicon personal machine; Command Code at ~/.local/bin/cmd"

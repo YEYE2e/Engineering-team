@@ -1,0 +1,7 @@
+[profile]
+name = "database"
+kind = "domain"
+description = "Schema design, safe reversible migrations, query plans, and indexing"
+recommended_skills = ["agent-optimization", "source-verification", "quality-assurance"]
+recommended_tools = ["rtk", "ripgrep", "graphify"]
+recommended_agents = ["architect", "data", "guardian", "verify"]

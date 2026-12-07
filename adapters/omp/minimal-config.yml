@@ -1,0 +1,54 @@
+# AgentOS Minimal OMP Configuration Overlay
+# Pass via: omp --mode rpc --no-ui --config adapters/omp/minimal-config.yml
+# Disables non-essential features (LSP, voice, word prediction, speculative launch, collab, browser/computer eval)
+# while preserving the core agent loop, compaction, edit/hashline, gitGuard, and worktree isolation.
+
+setupVersion: 3
+defaultThinkingLevel: auto
+hideThinkingBlock: true
+personality: pragmatic
+
+task:
+  maxRecursionDepth: 0
+  maxConcurrency: 2
+  completionProbe: false
+  speculativeLaunch: false
+
+tools:
+  approvalMode: write
+  artifactSpillThreshold: 20
+  artifactHeadBytes: 5
+  artifactTailBytes: 10
+  artifactTailLines: 250
+
+lsp:
+  enabled: false
+
+browser:
+  enabled: false
+
+computer:
+  enabled: false
+
+spelling:
+  autocomplete: off
+
+retry:
+  maxRetries: 2
+  modelFallback: false
+
+compaction:
+  thresholdPercent: 70
+  thresholdTokens: -1
+
+async:
+  widgets: false
+
+bash:
+  gitGuard: true
+
+session:
+  worktreeScope: directory
+
+providers:
+  cacheWarming: "off"

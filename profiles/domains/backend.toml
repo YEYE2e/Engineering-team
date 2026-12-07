@@ -1,0 +1,7 @@
+[profile]
+name = "backend"
+kind = "domain"
+description = "Backend APIs, services, business logic, and Rust/Python/.NET/Node systems"
+recommended_skills = ["agent-optimization", "context-management", "quality-assurance", "orchestrate"]
+recommended_tools = ["rtk", "ripgrep", "graphify", "context7"]
+recommended_agents = ["architect", "builder", "sentinel", "verify", "medic"]

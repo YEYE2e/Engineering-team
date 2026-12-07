@@ -1,0 +1,14 @@
+[profile]
+name = "endurance"
+kind = "execution"
+description = "Long-running multi-phase work with checkpoints, recovery, and strict budget caps"
+
+[execution]
+max_parallel_workers = 2
+max_retries = 3
+checkpoint_after_task = true
+
+[routing]
+planner_tier = "advanced"
+worker_tier = "standard"
+reviewer_tier = "advanced"

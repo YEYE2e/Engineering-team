@@ -1,0 +1,22 @@
+# Authorized AI Providers & Subscriptions (Declarative Metadata Only — Zero Credentials)
+
+[providers.google-antigravity]
+name = "Google AI Pro / Antigravity"
+access_method = "subscription_oauth"
+role_preference = ["planner", "orchestrator"]
+paid_overage = false
+cli_probe = "omp"
+
+[providers.openai-codex]
+name = "ChatGPT Plus / OpenAI Codex"
+access_method = "subscription_oauth"
+role_preference = ["reviewer", "advanced_worker"]
+paid_overage = false
+cli_probe = "codex"
+
+[providers.command-code]
+name = "Command Code Go"
+access_method = "subscription_cli"
+role_preference = ["worker", "explorer"]
+paid_overage = false
+cli_probe = "commandcode"

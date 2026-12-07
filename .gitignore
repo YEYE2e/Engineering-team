@@ -1,0 +1,22 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Generated prompt distributions
+/dist/
+
+# Local AgentOS state and private overrides
+.agentos/local/
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Backups and OS artifacts
+*.bak
+.DS_Store
+Thumbs.db

@@ -1,0 +1,5 @@
+[workflow]
+name = "research"
+description = "Codebase and documentation exploration with verified evidence"
+default_mode = "fast"
+steps = ["architect", "scribe"]

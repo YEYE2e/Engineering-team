@@ -1,0 +1,17 @@
+id = "graphify"
+name = "Graphify"
+category = "structural-knowledge"
+description = "Builds and queries codebase knowledge graphs (god nodes, communities, paths)"
+repository = "https://pypi.org/project/graphifyy/"
+license = "MIT"
+platforms = ["windows", "macos", "linux"]
+dependencies = ["uv"]
+target_version = "0.9.96"
+observed_version = "0.9.96"
+install_hint = "uv tool install graphifyy"
+detect_commands = ["graphify"]
+version_args = ["--version"]
+integrations = ["antigravity", "omp"]
+update_policy = "manual-pinned"
+permissions = "workspace-read"
+enabled = true

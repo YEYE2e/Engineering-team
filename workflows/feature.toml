@@ -1,0 +1,5 @@
+[workflow]
+name = "feature"
+description = "End-to-end feature delivery with spec, implementation, review, and tests"
+default_mode = "delegated"
+steps = ["architect", "builder", "sentinel", "verify", "scribe"]

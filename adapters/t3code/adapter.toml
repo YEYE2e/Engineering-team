@@ -1,0 +1,7 @@
+id = "t3code"
+name = "T3 Code"
+role = "external-acp-ui"
+protocol = "acp"
+platforms = ["windows", "macos", "linux"]
+capabilities = ["acp-client"]
+limitations = ["Interoperates via ACP over stdio (`omp acp` / `commandcode acp`)"]

@@ -1,0 +1,7 @@
+[profile]
+name = "research"
+kind = "domain"
+description = "Technical exploration, architecture audits, documentation synthesis, and comparisons"
+recommended_skills = ["source-verification", "context-management", "memory-management"]
+recommended_tools = ["ripgrep", "graphify", "context7"]
+recommended_agents = ["architect", "scribe", "sentinel"]

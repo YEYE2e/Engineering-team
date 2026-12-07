@@ -1,0 +1,8 @@
+id = "omp"
+name = "Oh My Pi"
+role = "primary-execution-runtime"
+protocol = "jsonl-rpc-v1-v2"
+platforms = ["windows", "macos", "linux"]
+capabilities = ["rpc", "streaming", "sessions", "compaction", "subagents", "worktrees", "skills", "mcp", "model-roles"]
+limitations = ["--restore is interactive-focused; RPC uses open_session/switch_session"]
+minimal_config = "adapters/omp/minimal-config.yml"

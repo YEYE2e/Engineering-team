@@ -1,0 +1,8 @@
+id = "antigravity"
+name = "Google Antigravity"
+role = "planner-and-orchestrator"
+protocol = "ide-agent"
+platforms = ["windows", "macos", "linux"]
+capabilities = ["planning", "orchestration", "mcp", "skills", "subagents"]
+limitations = ["Keep global GEMINI.md <= 4096 bytes to avoid truncation"]
+config_paths = ["~/.gemini/GEMINI.md", "~/.gemini/AGENTS.md", "~/.gemini/config/plugins/"]
