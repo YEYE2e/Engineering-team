@@ -1,6 +1,6 @@
-# Model Tiers & Concrete Model Registry
+# Model Tiers & Concrete Model Registry (AgentOS v0.1.5)
 # Concrete models start as `advertised` with `known_availability = "unknown"` until verified
-# by live CLI/provider evidence (e.g., `omp models --json` + `omp usage accounts`).
+# by live CLI/provider evidence and explicitly authorized via `<AGENTOS_HOME>/authorized-models.toml`.
 # Statuses: advertised | discovered | authorized | verified | unavailable | rate-limited
 
 [tiers.fast]
@@ -18,21 +18,52 @@ description = "Architecture, security audits, complex root-cause analysis, criti
 default_thinking = "high"
 max_context_hint = 256000
 
+# --- Command Code Go (Allowlisted Economy Worker) ---
+
 [[models]]
-id = "gemini-2.5-flash"
-provider = "google-antigravity"
+id = "deepseek/deepseek-v4.1-flash"
+provider = "command-code"
+harness = "commandcode"
+access_method = "subscription_cli"
+tier = "fast"
+tiers = ["fast", "standard"]
+capabilities = ["headless-print", "json-stream", "max-turns", "worktrees"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+
+# --- Oh My Pi (OMP) via ChatGPT Plus / OpenAI Codex ---
+
+[[models]]
+id = "openai-codex/gpt-6.1-terra"
+provider = "openai-codex"
 harness = "omp"
 access_method = "subscription_oauth"
 tier = "fast"
+tiers = ["fast", "standard"]
 capabilities = ["rpc", "streaming", "sessions", "json-stream"]
-supported_reasoning_levels = ["low", "medium"]
+supported_reasoning_levels = ["low", "medium", "high"]
 financial_restriction = "included_in_subscription"
 auth_status = "advertised"
 known_availability = "unknown"
 
 [[models]]
-id = "gemini-2.5-pro"
-provider = "google-antigravity"
+id = "openai-codex/gpt-6.2-sol"
+provider = "openai-codex"
+harness = "omp"
+access_method = "subscription_oauth"
+tier = "standard"
+tiers = ["standard", "advanced"]
+capabilities = ["rpc", "streaming", "sessions", "json-stream"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+
+[[models]]
+id = "openai-codex/gpt-6.2-astra"
+provider = "openai-codex"
 harness = "omp"
 access_method = "subscription_oauth"
 tier = "advanced"
@@ -42,17 +73,35 @@ financial_restriction = "included_in_subscription"
 auth_status = "advertised"
 known_availability = "unknown"
 
+# --- OpenAI Codex CLI via ChatGPT Plus ---
+
 [[models]]
-id = "gpt-5.3-codex"
+id = "gpt-6.1-terra"
 provider = "openai-codex"
 harness = "codex"
 access_method = "subscription_oauth"
-tier = "advanced"
+tier = "standard"
+tiers = ["fast", "standard", "advanced"]
 capabilities = ["exec-json", "json-stream", "review", "worktrees"]
 supported_reasoning_levels = ["low", "medium", "high"]
 financial_restriction = "included_in_subscription"
 auth_status = "advertised"
 known_availability = "unknown"
+
+[[models]]
+id = "gpt-6.2-sol"
+provider = "openai-codex"
+harness = "codex"
+access_method = "subscription_oauth"
+tier = "advanced"
+tiers = ["standard", "advanced"]
+capabilities = ["exec-json", "json-stream", "review", "worktrees"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+
+# --- Historical / Retired Models (Preserved for Session Provenance; Unavailable for Default Routing) ---
 
 [[models]]
 id = "openai-codex/gpt-5.3-codex"
@@ -64,16 +113,16 @@ capabilities = ["rpc", "streaming", "sessions", "json-stream"]
 supported_reasoning_levels = ["low", "medium", "high"]
 financial_restriction = "included_in_subscription"
 auth_status = "advertised"
-known_availability = "unknown"
+known_availability = "unavailable"
 
 [[models]]
-id = "commandcode-default"
-provider = "command-code"
-harness = "commandcode"
-access_method = "subscription_cli"
-tier = "standard"
-capabilities = ["headless-print", "json-stream", "max-turns", "worktrees"]
+id = "gpt-5.3-codex"
+provider = "openai-codex"
+harness = "codex"
+access_method = "subscription_oauth"
+tier = "advanced"
+capabilities = ["exec-json", "json-stream", "review", "worktrees"]
 supported_reasoning_levels = ["low", "medium", "high"]
-financial_restriction = "unknown_billing"
+financial_restriction = "included_in_subscription"
 auth_status = "advertised"
-known_availability = "unknown"
+known_availability = "unavailable"

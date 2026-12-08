@@ -47,6 +47,7 @@ pub struct CodexExecConfig {
     pub sandbox: String,
     pub ephemeral: bool,
     pub skip_git_repo_check: bool,
+    pub ignore_user_config: bool,
     pub timeout: Duration,
 }
 
@@ -61,6 +62,7 @@ impl Default for CodexExecConfig {
             sandbox: "workspace-write".to_string(),
             ephemeral: false,
             skip_git_repo_check: false,
+            ignore_user_config: false,
             timeout: Duration::from_secs(180),
         }
     }
@@ -194,6 +196,9 @@ pub async fn run_exec_with_cancel(
     }
     if config.skip_git_repo_check {
         cmd.arg("--skip-git-repo-check");
+    }
+    if config.ignore_user_config {
+        cmd.arg("--ignore-user-config");
     }
     cmd.arg(&config.prompt);
 

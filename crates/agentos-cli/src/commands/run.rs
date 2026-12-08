@@ -297,6 +297,7 @@ pub async fn cmd_run(paths: &AgentOsPaths, args: &RunArgs, json_out: bool) -> an
                 },
                 ephemeral: false,
                 skip_git_repo_check: !canon_cwd.join(".git").exists(),
+                ignore_user_config: true,
                 timeout: Duration::from_secs(policy.max_time_secs),
             };
 
