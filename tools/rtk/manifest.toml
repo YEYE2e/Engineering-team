@@ -1,0 +1,17 @@
+id = "rtk"
+name = "RTK"
+category = "token-optimization"
+description = "Reduces terminal output noise for supported git, test, and build commands"
+repository = "https://github.com/rtk-ai/rtk"
+license = "Apache-2.0"
+platforms = ["windows", "macos", "linux"]
+dependencies = []
+target_version = "0.44.2"
+observed_version = "0.44.2"
+install_hint = "Install RTK release binary into ~/.local/bin/rtk"
+detect_commands = ["rtk"]
+version_args = ["--version"]
+integrations = ["antigravity", "omp", "commandcode"]
+update_policy = "manual-pinned"
+permissions = "read-only-wrapper"
+enabled = true

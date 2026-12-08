@@ -1,0 +1,16 @@
+[upstream]
+name = "oh-my-pi"
+repository = "https://github.com/can1357/oh-my-pi.git"
+tag = "v19.4.8"
+commit = "72d16a4da381d0a95df762298decd38a9cb060c1"
+license = "MIT"
+audited_at = "2026-12-07"
+integration_strategy = "strategy-a-rpc-minimal-overlay"
+
+[protocol]
+rpc_versions = [1, 2]
+default_max_frame_bytes = 1048576
+default_max_reassembled_frame_bytes = 67108864
+
+[notes]
+summary = "AgentOS communicates with upstream omp via stdio JSONL RPC v1/v2 and manages a minimal config overlay in adapters/omp/minimal-config.yml."

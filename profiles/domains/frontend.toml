@@ -1,0 +1,7 @@
+[profile]
+name = "frontend"
+kind = "domain"
+description = "Web UI, components, accessibility, responsive styling, and browser verification"
+recommended_skills = ["agent-optimization", "context-management", "quality-assurance"]
+recommended_tools = ["rtk", "ripgrep", "context7", "playwright", "chrome-devtools"]
+recommended_agents = ["architect", "pixel", "sentinel", "verify"]

@@ -1,0 +1,5 @@
+[workflow]
+name = "bugfix"
+description = "Root-cause reproduction, minimal fix, and regression test"
+default_mode = "fast"
+steps = ["medic", "verify"]

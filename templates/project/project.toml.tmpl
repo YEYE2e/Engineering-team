@@ -1,0 +1,22 @@
+[project]
+name = "{{project_name}}"
+goal = "{{goal}}"
+stack = [{{stack_toml}}]
+architecture = "{{architecture}}"
+build_command = "{{build_cmd}}"
+test_command = "{{test_cmd}}"
+
+[profiles]
+machine = "{{machine_profile}}"
+domain = "{{domain_profile}}"
+execution = "{{execution_profile}}"
+
+[recommendations]
+skills = [{{skills_toml}}]
+agents = [{{agents_toml}}]
+
+[security]
+sensitive_paths = [".env", ".env.*", "secrets/"]
+auto_merge = false
+auto_deploy = false
+paid_overage = false

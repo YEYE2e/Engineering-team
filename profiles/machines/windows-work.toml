@@ -1,0 +1,7 @@
+[profile]
+name = "windows-work"
+kind = "machine"
+os = "windows"
+arch = "x86_64"
+shell = "powershell"
+notes = "Windows workstation with Visual Studio BuildTools, OMP, RTK, Graphify, Ripgrep, Codex, Command Code"

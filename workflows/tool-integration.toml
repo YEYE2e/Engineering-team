@@ -1,0 +1,5 @@
+[workflow]
+name = "tool-integration"
+description = "Evaluate, manifest, verify, and integrate an external tool safely"
+default_mode = "delegated"
+steps = ["architect", "guardian", "builder", "verify", "scribe"]

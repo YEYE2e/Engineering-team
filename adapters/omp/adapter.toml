@@ -1,0 +1,20 @@
+id = "omp"
+name = "Oh My Pi"
+role = "primary-execution-runtime"
+protocol = "jsonl-rpc-v1-v2"
+platforms = ["windows", "macos", "linux"]
+capabilities = ["rpc", "streaming", "sessions", "compaction", "subagents", "worktrees", "skills", "mcp", "model-roles"]
+limitations = ["--restore is interactive-focused; RPC uses open_session/switch_session"]
+minimal_config = "adapters/omp/minimal-config.yml"
+implementation_status = "active"
+merge_strategy = "separate_file"
+compatibility = "OMP JSONL RPC v1/v2 on Windows, macOS, Linux"
+managed_files = ["adapters/omp/minimal-config.yml"]
+validation_rules = ["valid_yaml", "no_credentials"]
+restrictions = ["never_copy_omp_agent_db_or_oauth_tokens"]
+
+[[targets]]
+root = "agentos_home"
+path = "adapters/omp/minimal-config.yml"
+source = "adapters/omp/minimal-config.yml"
+kind = "separate_file"

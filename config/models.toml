@@ -1,0 +1,79 @@
+# Model Tiers & Concrete Model Registry
+# Concrete models start as `advertised` with `known_availability = "unknown"` until verified
+# by live CLI/provider evidence (e.g., `omp models --json` + `omp usage accounts`).
+# Statuses: advertised | discovered | authorized | verified | unavailable | rate-limited
+
+[tiers.fast]
+description = "Searches, classification, documentation, simple localized edits"
+default_thinking = "low"
+max_context_hint = 128000
+
+[tiers.standard]
+description = "Normal feature implementation, unit tests, moderate debugging"
+default_thinking = "medium"
+max_context_hint = 256000
+
+[tiers.advanced]
+description = "Architecture, security audits, complex root-cause analysis, critical review"
+default_thinking = "high"
+max_context_hint = 256000
+
+[[models]]
+id = "gemini-2.5-flash"
+provider = "google-antigravity"
+harness = "omp"
+access_method = "subscription_oauth"
+tier = "fast"
+capabilities = ["rpc", "streaming", "sessions", "json-stream"]
+supported_reasoning_levels = ["low", "medium"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+
+[[models]]
+id = "gemini-2.5-pro"
+provider = "google-antigravity"
+harness = "omp"
+access_method = "subscription_oauth"
+tier = "advanced"
+capabilities = ["rpc", "streaming", "sessions", "json-stream"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+
+[[models]]
+id = "gpt-5.3-codex"
+provider = "openai-codex"
+harness = "codex"
+access_method = "subscription_oauth"
+tier = "advanced"
+capabilities = ["exec-json", "json-stream", "review", "worktrees"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+
+[[models]]
+id = "openai-codex/gpt-5.3-codex"
+provider = "openai-codex"
+harness = "omp"
+access_method = "subscription_oauth"
+tier = "standard"
+capabilities = ["rpc", "streaming", "sessions", "json-stream"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+
+[[models]]
+id = "commandcode-default"
+provider = "command-code"
+harness = "commandcode"
+access_method = "subscription_cli"
+tier = "standard"
+capabilities = ["headless-print", "json-stream", "max-turns", "worktrees"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "unknown_billing"
+auth_status = "advertised"
+known_availability = "unknown"

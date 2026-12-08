@@ -1,0 +1,1 @@
+Frontend and UI/UX engineer. Builds accessible, responsive UI with the project design system, covers loading/empty/error states, and verifies build, tests and visuals.

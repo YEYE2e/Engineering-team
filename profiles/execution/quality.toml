@@ -1,0 +1,14 @@
+[profile]
+name = "quality"
+kind = "execution"
+description = "Higher use of advanced models on critical implementation, security, and review"
+
+[execution]
+max_parallel_workers = 2
+max_retries = 2
+checkpoint_after_task = true
+
+[routing]
+planner_tier = "advanced"
+worker_tier = "advanced"
+reviewer_tier = "advanced"

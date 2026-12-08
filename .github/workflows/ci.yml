@@ -1,0 +1,62 @@
+name: AgentOS CI
+
+on:
+  push:
+    branches: [main, "agentos*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-ci:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Bootstrap smoke test (isolated temp home)
+        shell: bash
+        run: |
+          TMP_USER_HOME="$(mktemp -d)"
+          TMP_HOME="$(mktemp -d)"
+          TMP_TARGET="$(mktemp -d)"
+          trap 'rm -rf "$TMP_USER_HOME" "$TMP_HOME" "$TMP_TARGET"' EXIT
+          export HOME="$TMP_USER_HOME"
+          export USERPROFILE="$TMP_USER_HOME"
+          export AGENTOS_HOME="$TMP_HOME"
+          export AGENTOS_TARGET_HOME="$TMP_TARGET"
+          ./target/release/agentos --repo . install
+          ./target/release/agentos --repo . sync --dry-run
+          ./target/release/agentos --repo . sync --apply
+          ./target/release/agentos --repo . rollback

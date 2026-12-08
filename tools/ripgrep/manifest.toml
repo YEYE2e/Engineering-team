@@ -1,0 +1,17 @@
+id = "ripgrep"
+name = "ripgrep"
+category = "search"
+description = "Fast line-oriented regex search respecting .gitignore"
+repository = "https://github.com/BurntSushi/ripgrep"
+license = "Unlicense/MIT"
+platforms = ["windows", "macos", "linux"]
+dependencies = []
+target_version = "16.0.0"
+observed_version = "16.0.0"
+install_hint = "winget install BurntSushi.ripgrep.MSVC (Windows) or brew install ripgrep (macOS)"
+detect_commands = ["rg"]
+version_args = ["--version"]
+integrations = ["antigravity", "omp", "commandcode", "codex"]
+update_policy = "system-package"
+permissions = "workspace-read"
+enabled = true

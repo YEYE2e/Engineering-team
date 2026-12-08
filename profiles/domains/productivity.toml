@@ -1,0 +1,7 @@
+[profile]
+name = "productivity"
+kind = "domain"
+description = "Workflow automation, task tracking, documentation, and personal tooling"
+recommended_skills = ["task-management", "memory-management", "agent-optimization"]
+recommended_tools = ["rtk", "ripgrep"]
+recommended_agents = ["atlas", "builder", "scribe"]

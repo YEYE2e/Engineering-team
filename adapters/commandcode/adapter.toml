@@ -1,0 +1,24 @@
+id = "commandcode"
+name = "Command Code"
+role = "economy-worker"
+protocol = "cli-headless-ndjson-and-acp"
+platforms = ["windows", "macos", "linux"]
+capabilities = ["headless-print", "json-stream", "acp", "worktrees", "max-turns", "resume"]
+limitations = [
+  "On Windows, `cmd` resolves to system32\\cmd.exe; invoke `commandcode.cmd` or `command-code.cmd`",
+  "Command Code CLI v1.95.0 consumes project AGENTS.md rather than a global instructions file in agentos_home; reference only"
+]
+windows_binaries = ["commandcode.cmd", "command-code.cmd", "cmdc.cmd"]
+unix_binaries = ["commandcode", "cmd"]
+implementation_status = "partial"
+merge_strategy = "read_only_reference"
+compatibility = "Command Code CLI headless NDJSON and ACP on Windows, macOS, Linux (global instructions reference-only)"
+managed_files = []
+validation_rules = ["max_bytes:4096", "no_credentials"]
+restrictions = ["never_copy_commandcode_session_tokens"]
+
+[[targets]]
+root = "agentos_home"
+path = "adapters/commandcode/instructions.md"
+source = "instructions/global.md"
+kind = "reference_only"

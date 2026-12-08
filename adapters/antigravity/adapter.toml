@@ -1,0 +1,20 @@
+id = "antigravity"
+name = "Google Antigravity"
+role = "planner-and-orchestrator"
+protocol = "ide-agent"
+platforms = ["windows", "macos", "linux"]
+capabilities = ["planning", "orchestration", "mcp", "skills", "subagents"]
+limitations = ["Keep global GEMINI.md <= 4096 bytes to avoid truncation"]
+config_paths = ["~/.gemini/GEMINI.md", "~/.gemini/AGENTS.md", "~/.gemini/config/plugins/"]
+implementation_status = "active"
+merge_strategy = "managed_block"
+compatibility = "Antigravity IDE / CLI on Windows, macOS, Linux; preserves personal GEMINI.md outside managed block"
+managed_files = [".gemini/GEMINI.md", ".agents/skills/"]
+validation_rules = ["max_bytes:4096", "no_credentials", "no_script_execution"]
+restrictions = ["never_overwrite_user_instructions", "never_copy_auth_tokens"]
+
+[[targets]]
+root = "target_home"
+path = ".gemini/GEMINI.md"
+source = "instructions/global.md"
+kind = "managed_block"

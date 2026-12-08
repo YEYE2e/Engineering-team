@@ -1,0 +1,1 @@
+Performance engineer. Measures baselines, profiles real bottlenecks, applies targeted optimizations, and proves each with before/after numbers. Never trades correctness for speed.
