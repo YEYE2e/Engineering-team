@@ -33,7 +33,7 @@ fn cli_help_version_and_catalog_commands() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("0.1.1"));
+        .stdout(predicate::str::contains("0.1.2"));
 
     agentos_cmd(&home, &target)
         .args(["skills", "validate", "--json"])
@@ -292,14 +292,16 @@ fn controlled_worker_flow_commandcode_and_codex_persist_session_and_handoff() {
 
         let json_out: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(json_out["runtime"], runtime);
-        assert_eq!(json_out["session_id"], expected_sid);
+        assert_eq!(json_out["runtime_session_id"], expected_sid);
+        let stable_sid = json_out["session_id"].as_str().unwrap().to_string();
+        assert_ne!(stable_sid, expected_sid);
         assert_eq!(json_out["status"], "completed");
 
         // Verify worker actually mutated workspace file
         let marker_content = std::fs::read_to_string(work_repo.path().join(marker_file)).unwrap();
         assert!(marker_content.contains("verified_change=ok"));
 
-        // Verify session persisted in SQLite via `agentos sessions list --json`
+        // Verify single stable session row in SQLite (no duplicate rows) with runtime_session_id reference
         let sess_out = agentos_cmd(&home, &target)
             .args(["sessions", "list", "--json"])
             .assert()
@@ -307,14 +309,254 @@ fn controlled_worker_flow_commandcode_and_codex_persist_session_and_handoff() {
             .get_output()
             .stdout
             .clone();
-        let sess_str = String::from_utf8(sess_out).unwrap();
-        assert!(sess_str.contains(expected_sid));
+        let sess_arr: Vec<serde_json::Value> = serde_json::from_slice(&sess_out).unwrap();
+        let matching: Vec<_> = sess_arr
+            .iter()
+            .filter(|s| s["runtime"] == runtime)
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0]["id"], stable_sid);
+        assert_eq!(matching[0]["runtime_session_id"], expected_sid);
 
         // Verify structured handoff generated
         let handoff_md = std::fs::read_to_string(&handoff_path).unwrap();
         assert!(handoff_md.contains("# AgentOS Task Handoff"));
+        assert!(handoff_md.contains(&stable_sid));
         assert!(handoff_md.contains(expected_sid));
         assert!(handoff_md.contains(runtime));
+    }
+}
+
+#[test]
+fn run_dry_run_displays_effective_policy_and_blocks_cli_relaxation() {
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+
+    let out = agentos_cmd(&home, &target)
+        .args([
+            "run",
+            "--runtime",
+            "omp",
+            "--profile",
+            "economy",
+            "--cwd",
+            &work.path().to_string_lossy(),
+            "--read-only",
+            "--dry-run",
+            "--json",
+            "Inspect policy",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["policy"]["profile"], "economy");
+    assert_eq!(v["policy"]["max_time_secs"], 300);
+    assert_eq!(v["policy"]["budget"]["mode"]["kind"], "subscription_quota");
+    assert_eq!(v["policy"]["write_restrictions"]["read_only"], true);
+    assert!(v["policy"]["provenance"]["max_time_secs"].is_string());
+
+    // Attempting to relax timeout above economy's 300s cap MUST fail with exit code 2
+    agentos_cmd(&home, &target)
+        .args([
+            "run",
+            "--runtime",
+            "omp",
+            "--profile",
+            "economy",
+            "--cwd",
+            &work.path().to_string_lossy(),
+            "--timeout",
+            "9999",
+            "--dry-run",
+            "Exceed budget",
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn resume_restores_directory_requires_confirm_and_blocks_non_omp() {
+    use agentos_core::state::StateStore;
+
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let orig_dir = TempDir::new().unwrap();
+    let other_dir = TempDir::new().unwrap();
+    let mock_omp = create_mock_omp_script(&bin_dir);
+
+    let store = StateStore::open(&home.path().join("state.db")).unwrap();
+    store
+        .upsert_session(
+            "sess-omp-dir",
+            "omp",
+            &orig_dir.path().to_string_lossy(),
+            None,
+            Some("balanced"),
+            "completed",
+            None,
+        )
+        .unwrap();
+    store
+        .upsert_session(
+            "sess-codex-1",
+            "codex",
+            &orig_dir.path().to_string_lossy(),
+            None,
+            Some("balanced"),
+            "completed",
+            None,
+        )
+        .unwrap();
+    drop(store);
+
+    // 1. Resuming from another directory without --cwd restores original directory
+    let out = agentos_cmd(&home, &target)
+        .current_dir(other_dir.path())
+        .env("AGENTOS_OMP_BIN", &mock_omp)
+        .args(["resume", "sess-omp-dir", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["recovery_mode"], "reopen_completed");
+    let expected_orig = std::fs::canonicalize(orig_dir.path()).unwrap();
+    assert_eq!(
+        std::path::PathBuf::from(v["restored_cwd"].as_str().unwrap()),
+        expected_orig
+    );
+
+    // 2. Overriding --cwd to a different dir without --confirm-cwd MUST fail
+    agentos_cmd(&home, &target)
+        .env("AGENTOS_OMP_BIN", &mock_omp)
+        .args([
+            "resume",
+            "sess-omp-dir",
+            "--cwd",
+            &other_dir.path().to_string_lossy(),
+        ])
+        .assert()
+        .code(2);
+
+    // 3. Overriding --cwd WITH --confirm-cwd succeeds
+    agentos_cmd(&home, &target)
+        .env("AGENTOS_OMP_BIN", &mock_omp)
+        .args([
+            "resume",
+            "sess-omp-dir",
+            "--cwd",
+            &other_dir.path().to_string_lossy(),
+            "--confirm-cwd",
+            "--json",
+        ])
+        .assert()
+        .success();
+
+    // 4. Resuming a non-OMP session (codex) MUST fail with unsupported error (never spawn OMP)
+    agentos_cmd(&home, &target)
+        .env("AGENTOS_OMP_BIN", &mock_omp)
+        .args(["resume", "sess-codex-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unsupported"));
+}
+
+#[test]
+fn run_failure_modes_finalize_session_and_run_state() {
+    use agentos_core::state::StateStore;
+
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+
+    // 1. Pre-handshake exit (mock exits immediately without emitting `ready`)
+    let crash_js = bin_dir.path().join("crash_omp.mjs");
+    std::fs::write(&crash_js, "process.exit(1);\n").unwrap();
+    let crash_omp = wrap_node_script(&bin_dir, "crash-omp", &crash_js);
+
+    agentos_cmd(&home, &target)
+        .env("AGENTOS_OMP_BIN", &crash_omp)
+        .args([
+            "run",
+            "--runtime",
+            "omp",
+            "--cwd",
+            &work.path().to_string_lossy(),
+            "--session-id",
+            "sess-fail-handshake",
+            "hello",
+        ])
+        .assert()
+        .failure();
+
+    // 2. Auth error (401 from commandcode) -> exit code 4
+    let auth_js = bin_dir.path().join("auth_cc.mjs");
+    std::fs::write(
+        &auth_js,
+        "console.error('401 Unauthorized'); process.exit(1);\n",
+    )
+    .unwrap();
+    let auth_cc = wrap_node_script(&bin_dir, "auth-cc", &auth_js);
+
+    agentos_cmd(&home, &target)
+        .env("AGENTOS_COMMANDCODE_BIN", &auth_cc)
+        .args([
+            "run",
+            "--runtime",
+            "commandcode",
+            "--cwd",
+            &work.path().to_string_lossy(),
+            "--session-id",
+            "sess-fail-auth",
+            "hello",
+        ])
+        .assert()
+        .code(4);
+
+    // 3. Timeout on codex
+    let slow_js = bin_dir.path().join("slow_codex.mjs");
+    std::fs::write(&slow_js, "setTimeout(() => {}, 10000);\n").unwrap();
+    let slow_codex = wrap_node_script(&bin_dir, "slow-codex", &slow_js);
+
+    agentos_cmd(&home, &target)
+        .env("AGENTOS_CODEX_BIN", &slow_codex)
+        .args([
+            "run",
+            "--runtime",
+            "codex",
+            "--cwd",
+            &work.path().to_string_lossy(),
+            "--timeout",
+            "1",
+            "--session-id",
+            "sess-fail-timeout",
+            "hello",
+        ])
+        .assert()
+        .failure();
+
+    // Verify NONE of the failed sessions/runs were left in `running` or `active` state
+    let store = StateStore::open(&home.path().join("state.db")).unwrap();
+    for sid in ["sess-fail-handshake", "sess-fail-auth", "sess-fail-timeout"] {
+        let sess = store.get_session(sid).unwrap().unwrap();
+        assert_eq!(
+            sess.status, "failed",
+            "session {sid} stuck in {}",
+            sess.status
+        );
+        let run = store.get_latest_run(sid).unwrap().unwrap();
+        assert_eq!(
+            run.status, "failed",
+            "run for {sid} stuck in {}",
+            run.status
+        );
     }
 }
 

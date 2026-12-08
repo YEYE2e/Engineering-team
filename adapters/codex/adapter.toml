@@ -6,3 +6,15 @@ platforms = ["windows", "macos", "linux"]
 capabilities = ["exec-json", "review", "mcp", "resume", "output-schema"]
 limitations = ["Uses subscription auth via `codex login`; do not extract private tokens"]
 binaries = ["codex", "codex.exe"]
+implementation_status = "active"
+merge_strategy = "managed_block"
+compatibility = "OpenAI Codex CLI exec --json on Windows, macOS, Linux; preserves user ~/.codex/AGENTS.md"
+managed_files = [".codex/AGENTS.md"]
+validation_rules = ["max_bytes:4096", "no_credentials"]
+restrictions = ["never_overwrite_user_instructions", "never_touch_codex_auth_json"]
+
+[[targets]]
+root = "target_home"
+path = ".codex/AGENTS.md"
+source = "instructions/global.md"
+kind = "managed_block"

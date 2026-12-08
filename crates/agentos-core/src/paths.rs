@@ -151,17 +151,56 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Rejects paths whose leaf is a symlink (including dangling symlinks).
+/// Returns true if metadata represents a symlink or (on Windows) a reparse point / junction.
+pub fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects paths whose leaf is a symlink or Windows reparse point/junction (including dangling symlinks).
 pub fn ensure_not_symlink(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(AgentOsError::PathSafety(format!(
-            "refusing symlink target: {}",
+        Ok(meta) if is_symlink_or_reparse(&meta) => Err(AgentOsError::PathSafety(format!(
+            "refusing symlink or reparse target: {}",
             path.display()
         ))),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(AgentOsError::Io(e)),
     }
+}
+
+/// Validates that `target` is lexically and canonically inside `root`, with no symlinks or
+/// Windows junctions in any ancestor or at the leaf.
+pub fn ensure_path_within_root(root: &Path, target: &Path) -> Result<()> {
+    for comp in target.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(AgentOsError::PathSafety(format!(
+                "refusing parent traversal in: {}",
+                target.display()
+            )));
+        }
+    }
+    let rel = target.strip_prefix(root).map_err(|_| {
+        AgentOsError::PathSafety(format!(
+            "path {} is outside allowed root {}",
+            target.display(),
+            root.display()
+        ))
+    })?;
+    safe_join(root, rel)?;
+    ensure_not_symlink(target)?;
+    Ok(())
 }
 
 /// Safely joins `rel` onto `base`, preventing path traversal (`..`), absolute paths,
@@ -196,9 +235,9 @@ pub fn safe_join(base: &Path, rel: &Path) -> Result<PathBuf> {
             if let Component::Normal(part) = comp {
                 cursor.push(part);
                 if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
-                    if meta.file_type().is_symlink() {
+                    if is_symlink_or_reparse(&meta) {
                         return Err(AgentOsError::PathSafety(format!(
-                            "refusing symlink component in managed path: {}",
+                            "refusing symlink or junction component in managed path: {}",
                             cursor.display()
                         )));
                     }
@@ -267,5 +306,28 @@ mod tests {
         std::os::unix::fs::symlink(&outside, base.join("link")).unwrap();
         let err = safe_join(&base, Path::new("link/new_file.md")).unwrap_err();
         assert!(matches!(err, AgentOsError::PathSafety(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_join_and_root_check_reject_windows_junction() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("base");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = base.join("junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "mklink /J failed: {:?}", status);
+
+        let err = safe_join(&base, Path::new("junc/new_file.md")).unwrap_err();
+        assert!(matches!(err, AgentOsError::PathSafety(_)));
+        let err2 = ensure_path_within_root(&base, &link.join("new_file.md")).unwrap_err();
+        assert!(matches!(err2, AgentOsError::PathSafety(_)));
     }
 }

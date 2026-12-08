@@ -1,4 +1,5 @@
-use crate::error::Result;
+use crate::error::{AgentOsError, Result};
+use crate::paths::is_symlink_or_reparse;
 use crate::tools::EXCLUDED_TOOL_IDS;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -26,6 +27,13 @@ pub struct SkillValidationReport {
     pub total_checked: usize,
     pub valid_count: usize,
     pub issues: Vec<SkillValidationIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillResource {
+    pub skill_name: String,
+    pub relative_path: PathBuf,
+    pub source_path: PathBuf,
 }
 
 /// Discovers all `SKILL.md` files under `repo_root/skills/`.
@@ -64,6 +72,87 @@ pub fn discover_repo_skills(repo_root: &Path) -> Result<Vec<SkillInfo>> {
         });
     }
     Ok(out)
+}
+
+/// Discovers full skill directory trees (`SKILL.md`, `references/`, `scripts/`, `assets/`, and
+/// non-secret sibling resources), rejecting symlinks/junctions and credential-like filenames.
+pub fn discover_skill_resources(repo_root: &Path) -> Result<Vec<SkillResource>> {
+    let skills = discover_repo_skills(repo_root)?;
+    let mut resources = Vec::new();
+    for skill in skills {
+        let Some(skill_dir) = skill.path.parent() else {
+            continue;
+        };
+        collect_skill_tree(skill_dir, skill_dir, &skill.name, 0, &mut resources)?;
+    }
+    resources.sort_by(|a, b| {
+        a.skill_name
+            .cmp(&b.skill_name)
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+    Ok(resources)
+}
+
+fn collect_skill_tree(
+    skill_root: &Path,
+    dir: &Path,
+    skill_name: &str,
+    depth: usize,
+    out: &mut Vec<SkillResource>,
+) -> Result<()> {
+    if depth > MAX_SKILL_WALK_DEPTH {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(AgentOsError::PathSafety(format!(
+                "refusing symlink or junction inside skill '{}': {}",
+                skill_name,
+                path.display()
+            )));
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if is_secret_like_filename(&fname) {
+            return Err(AgentOsError::SecurityViolation(format!(
+                "refusing credential-like file inside skill '{}': {}",
+                skill_name, fname
+            )));
+        }
+        if meta.is_dir() {
+            // At skill root, allow only authorized resource directories.
+            if depth == 0 && !matches!(fname.as_str(), "references" | "scripts" | "assets") {
+                continue;
+            }
+            collect_skill_tree(skill_root, &path, skill_name, depth + 1, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(skill_root)
+                .map_err(|e| AgentOsError::PathSafety(e.to_string()))?
+                .to_path_buf();
+            out.push(SkillResource {
+                skill_name: skill_name.to_string(),
+                relative_path: rel,
+                source_path: path,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_secret_like_filename(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower == "auth.json"
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.contains("secret")
+        || lower.contains("credential")
+        || lower.contains("oauth")
 }
 
 /// Validates all skills in `repo_root/skills/` against Agent Skills rules.

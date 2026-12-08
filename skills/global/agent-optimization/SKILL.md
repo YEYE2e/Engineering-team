@@ -13,7 +13,7 @@ description: Optimize terminal commands, repository exploration, context usage, 
 ## Repository Exploration (Graphify, Ripgrep & agy-fast)
 - Prefer existing `graphify-out/` graphs when relevant to understand architecture and dependencies; always verify graph findings against source files and never rebuild graphs unnecessarily.
 - Use `rg` (ripgrep) or `agy-fast` (`batch_search`, `quick_outline`, `read_slices`) for targeted searches before reading files.
-- Avoid unnecessary full repository scans; read only relevant line ranges.
+- Avoid unnecessary full repository scans; read only relevant line ranges and avoid repeated searches or file reads.
 
 ## Documentation & MCP Hygiene (Context7 & agy-fast)
 - Use `Context7` on demand for up-to-date framework/library API references instead of guessing or pulling full web pages.

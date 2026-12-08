@@ -2,6 +2,7 @@ pub mod codex;
 pub mod commandcode;
 pub mod frame;
 pub mod omp;
+pub mod process;
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;

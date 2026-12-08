@@ -106,6 +106,9 @@ pub struct SyncArgs {
     /// Overwrite externally modified targets (after creating backup)
     #[arg(long)]
     pub force: bool,
+    /// Recover an interrupted sync transaction
+    #[arg(long)]
+    pub recover: bool,
 }
 
 #[derive(Debug, Args)]
@@ -258,20 +261,29 @@ pub struct RunArgs {
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
     /// Maximum conversation turns for Command Code headless mode
-    #[arg(long, default_value_t = 10)]
-    pub max_turns: u32,
+    #[arg(long)]
+    pub max_turns: Option<u32>,
     /// OMP --max-time cap (e.g. 60, 5m)
     #[arg(long)]
     pub max_time: Option<String>,
     /// OMP --max-cost cap in USD
     #[arg(long)]
     pub max_cost: Option<f64>,
-    /// Client wait timeout in seconds
-    #[arg(long, default_value_t = 180)]
-    pub timeout: u64,
+    /// Client wait timeout in seconds (defaults to profile budget)
+    #[arg(long)]
+    pub timeout: Option<u64>,
     /// Runtime to execute with
     #[arg(long, value_enum, default_value_t = RunRuntime::Omp)]
     pub runtime: RunRuntime,
+    /// Restrict workspace writes (read-only sandbox/permission mode)
+    #[arg(long)]
+    pub read_only: bool,
+    /// Explicitly authorize relaxing non-security profile limits
+    #[arg(long)]
+    pub allow_policy_override: bool,
+    /// Optional task ID to associate with this session
+    #[arg(long)]
+    pub task_id: Option<String>,
     /// Write a structured handoff summary file after execution
     #[arg(long)]
     pub handoff: Option<PathBuf>,
@@ -291,7 +303,7 @@ pub enum SessionsSubcommand {
 
 #[derive(Debug, Args)]
 pub struct ResumeArgs {
-    /// Session ID to reopen
+    /// AgentOS session ID to reopen or recover
     pub session_id: String,
     /// Optional continuation prompt
     pub prompt: Option<String>,
@@ -301,10 +313,34 @@ pub struct ResumeArgs {
     /// Optional explicit model selector
     #[arg(long)]
     pub model: Option<String>,
+    /// Reasoning effort level override (low, medium, high)
+    #[arg(long)]
+    pub effort: Option<String>,
+    /// Execution profile override
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Working directory override (requires --confirm-cwd if different from original)
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
+    /// Confirm continuing in a directory different from the original session directory
+    #[arg(long)]
+    pub confirm_cwd: bool,
     /// Directory where OMP stores session transcripts
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
-    /// Client RPC wait timeout in seconds
-    #[arg(long, default_value_t = 180)]
-    pub timeout: u64,
+    /// Client RPC wait timeout in seconds (defaults to restored policy)
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// OMP --max-time cap (e.g. 60, 5m)
+    #[arg(long)]
+    pub max_time: Option<String>,
+    /// Restrict workspace writes (read-only mode)
+    #[arg(long)]
+    pub read_only: bool,
+    /// Explicitly authorize relaxing non-security profile limits
+    #[arg(long)]
+    pub allow_policy_override: bool,
+    /// Print restored policy and recovery plan without spawning runtime
+    #[arg(long)]
+    pub dry_run: bool,
 }

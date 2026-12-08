@@ -350,6 +350,13 @@ pub fn resolve_config(
     if exec_path.is_file() {
         let ov = ResolvedConfig::load_overlay_file(&exec_path)?;
         resolved.apply_overlay(ConfigLayer::ExecutionProfile, &ov)?;
+        if execution_profile.is_some() {
+            resolved.effective.general.default_profile = exec_name.to_string();
+            resolved.provenance.insert(
+                "general.default_profile".into(),
+                ConfigLayer::ExecutionProfile,
+            );
+        }
     } else if execution_profile.is_some() {
         return Err(AgentOsError::NotFound(format!(
             "execution profile '{exec_name}'"

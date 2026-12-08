@@ -16,6 +16,41 @@ pub struct SessionRecord {
     pub created_at: String,
     pub updated_at: String,
     pub summary: Option<String>,
+    #[serde(default)]
+    pub runtime_session_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub session_dir: Option<String>,
+    #[serde(default)]
+    pub policy_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionMetadata<'a> {
+    pub runtime_session_id: Option<&'a str>,
+    pub project_id: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub reasoning: Option<&'a str>,
+    pub session_dir: Option<&'a str>,
+    pub policy_json: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncTransactionRecord {
+    pub id: String,
+    pub status: String,
+    pub backup_dir: String,
+    pub journal_json: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,8 +158,39 @@ impl StateStore {
                 sha256 TEXT NOT NULL,
                 synced_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sync_transactions (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                backup_dir TEXT NOT NULL,
+                journal_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
+        self.ensure_session_columns()?;
+        Ok(())
+    }
+
+    fn ensure_session_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(sessions)")?;
+        let existing: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<_, _>>()?;
+        for col in [
+            "runtime_session_id",
+            "project_id",
+            "task_id",
+            "provider",
+            "reasoning",
+            "session_dir",
+            "policy_json",
+        ] {
+            if !existing.contains(col) {
+                self.conn
+                    .execute(&format!("ALTER TABLE sessions ADD COLUMN {col} TEXT"), [])?;
+            }
+        }
         Ok(())
     }
 
@@ -139,40 +205,93 @@ impl StateStore {
         status: &str,
         summary: Option<&str>,
     ) -> Result<()> {
+        self.upsert_session_with_meta(
+            id,
+            runtime,
+            project_path,
+            model,
+            profile,
+            status,
+            summary,
+            &SessionMetadata::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_session_with_meta(
+        &self,
+        id: &str,
+        runtime: &str,
+        project_path: &str,
+        model: Option<&str>,
+        profile: Option<&str>,
+        status: &str,
+        summary: Option<&str>,
+        meta: &SessionMetadata<'_>,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let clean_summary = summary.map(redact_secrets);
+        let clean_policy = meta.policy_json.map(redact_secrets);
         self.conn.execute(
-            "INSERT INTO sessions (id, runtime, project_path, model, profile, status, created_at, updated_at, summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
+            "INSERT INTO sessions (
+                id, runtime, project_path, model, profile, status, created_at, updated_at, summary,
+                runtime_session_id, project_id, task_id, provider, reasoning, session_dir, policy_json
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                status = excluded.status,
                model = COALESCE(excluded.model, sessions.model),
                profile = COALESCE(excluded.profile, sessions.profile),
                updated_at = excluded.updated_at,
-               summary = COALESCE(excluded.summary, sessions.summary)",
-            params![id, runtime, project_path, model, profile, status, now, clean_summary],
+               summary = COALESCE(excluded.summary, sessions.summary),
+               runtime_session_id = COALESCE(excluded.runtime_session_id, sessions.runtime_session_id),
+               project_id = COALESCE(excluded.project_id, sessions.project_id),
+               task_id = COALESCE(excluded.task_id, sessions.task_id),
+               provider = COALESCE(excluded.provider, sessions.provider),
+               reasoning = COALESCE(excluded.reasoning, sessions.reasoning),
+               session_dir = COALESCE(excluded.session_dir, sessions.session_dir),
+               policy_json = COALESCE(excluded.policy_json, sessions.policy_json)",
+            params![
+                id,
+                runtime,
+                project_path,
+                model,
+                profile,
+                status,
+                now,
+                clean_summary,
+                meta.runtime_session_id,
+                meta.project_id,
+                meta.task_id,
+                meta.provider,
+                meta.reasoning,
+                meta.session_dir,
+                clean_policy
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_runtime_session_id(
+        &self,
+        agentos_session_id: &str,
+        runtime_session_id: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE sessions SET runtime_session_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![agentos_session_id, runtime_session_id, now],
         )?;
         Ok(())
     }
 
     pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, runtime, project_path, model, profile, status, created_at, updated_at, summary
+            "SELECT id, runtime, project_path, model, profile, status, created_at, updated_at, summary,
+                    runtime_session_id, project_id, task_id, provider, reasoning, session_dir, policy_json
              FROM sessions ORDER BY updated_at DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            Ok(SessionRecord {
-                id: row.get(0)?,
-                runtime: row.get(1)?,
-                project_path: row.get(2)?,
-                model: row.get(3)?,
-                profile: row.get(4)?,
-                status: row.get(5)?,
-                created_at: row.get(6)?,
-                updated_at: row.get(7)?,
-                summary: row.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_session_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -182,23 +301,33 @@ impl StateStore {
 
     pub fn get_session(&self, id: &str) -> Result<Option<SessionRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, runtime, project_path, model, profile, status, created_at, updated_at, summary
+            "SELECT id, runtime, project_path, model, profile, status, created_at, updated_at, summary,
+                    runtime_session_id, project_id, task_id, provider, reasoning, session_dir, policy_json
              FROM sessions WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![id], |row| {
-            Ok(SessionRecord {
-                id: row.get(0)?,
-                runtime: row.get(1)?,
-                project_path: row.get(2)?,
-                model: row.get(3)?,
-                profile: row.get(4)?,
-                status: row.get(5)?,
-                created_at: row.get(6)?,
-                updated_at: row.get(7)?,
-                summary: row.get(8)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![id], Self::map_session_row)?;
         Ok(rows.next().transpose()?)
+    }
+
+    fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+        Ok(SessionRecord {
+            id: row.get(0)?,
+            runtime: row.get(1)?,
+            project_path: row.get(2)?,
+            model: row.get(3)?,
+            profile: row.get(4)?,
+            status: row.get(5)?,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+            summary: row.get(8)?,
+            runtime_session_id: row.get(9)?,
+            project_id: row.get(10)?,
+            task_id: row.get(11)?,
+            provider: row.get(12)?,
+            reasoning: row.get(13)?,
+            session_dir: row.get(14)?,
+            policy_json: row.get(15)?,
+        })
     }
 
     pub fn record_run_start(&self, run_id: &str, session_id: &str, prompt: &str) -> Result<()> {
@@ -393,6 +522,75 @@ impl StateStore {
     pub fn delete_backup_record(&self, backup_id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM sync_backups WHERE id = ?1", params![backup_id])?;
+        Ok(())
+    }
+
+    pub fn upsert_sync_transaction(
+        &self,
+        id: &str,
+        status: &str,
+        backup_dir: &str,
+        journal_json: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO sync_transactions (id, status, backup_dir, journal_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               backup_dir = excluded.backup_dir,
+               journal_json = excluded.journal_json,
+               updated_at = excluded.updated_at",
+            params![id, status, backup_dir, journal_json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_sync_transaction(&self, id: &str) -> Result<Option<SyncTransactionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, status, backup_dir, journal_json, created_at, updated_at
+             FROM sync_transactions WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], |r| {
+            Ok(SyncTransactionRecord {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                backup_dir: r.get(2)?,
+                journal_json: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn list_incomplete_sync_transactions(&self) -> Result<Vec<SyncTransactionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, status, backup_dir, journal_json, created_at, updated_at
+             FROM sync_transactions
+             WHERE status NOT IN ('committed', 'rolled_back')
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncTransactionRecord {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                backup_dir: r.get(2)?,
+                journal_json: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_sync_transaction(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM sync_transactions WHERE id = ?1", params![id])?;
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentos-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "agentos-core",
  "agentos-runtime",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "directories",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-runtime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "serde",

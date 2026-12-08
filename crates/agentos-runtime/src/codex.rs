@@ -1,3 +1,6 @@
+use crate::process::{
+    collect_bounded_output, ProcessRunError, DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -5,6 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Command;
+use tokio::sync::watch;
 
 #[derive(Debug, Error)]
 pub enum CodexError {
@@ -14,11 +18,20 @@ pub enum CodexError {
     #[error("Codex process I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Codex invalid arguments: {0}")]
+    InvalidArgs(String),
+
     #[error("Codex authentication required (run `codex login`): {0}")]
     Unauthorized(String),
 
     #[error("Codex execution timed out after {0}s")]
     Timeout(u64),
+
+    #[error("Codex execution cancelled")]
+    Cancelled,
+
+    #[error("Codex returned invalid or incomplete output: {0}")]
+    InvalidOutput(String),
 
     #[error("Codex exited with status {code}: {stderr}")]
     Failed { code: i32, stderr: String },
@@ -135,6 +148,29 @@ pub async fn codex_authenticated() -> Result<bool, CodexError> {
 
 /// Runs `codex exec --json` headlessly with sandbox, timeout, and structured JSONL parsing.
 pub async fn run_exec(config: &CodexExecConfig) -> Result<CodexRunResult, CodexError> {
+    run_exec_with_cancel(config, None).await
+}
+
+/// Runs `codex exec --json` headlessly with cancellation, bounded output, and strict JSONL verification.
+pub async fn run_exec_with_cancel(
+    config: &CodexExecConfig,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<CodexRunResult, CodexError> {
+    if config.prompt.trim().is_empty() || config.prompt.contains('\0') {
+        return Err(CodexError::InvalidArgs(
+            "prompt must be non-empty and contain no NUL bytes".into(),
+        ));
+    }
+    if config.timeout.as_secs() == 0 {
+        return Err(CodexError::InvalidArgs("timeout must be >= 1s".into()));
+    }
+    if !config.cwd.is_dir() {
+        return Err(CodexError::InvalidArgs(format!(
+            "cwd does not exist or is not a directory: {}",
+            config.cwd.display()
+        )));
+    }
+
     let bin = match &config.binary_path {
         Some(p) => p.clone(),
         None => find_codex_binary().ok_or(CodexError::BinaryNotFound)?,
@@ -159,15 +195,21 @@ pub async fn run_exec(config: &CodexExecConfig) -> Result<CodexRunResult, CodexE
     if config.skip_git_repo_check {
         cmd.arg("--skip-git-repo-check");
     }
-    cmd.arg(&config.prompt)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.arg(&config.prompt);
 
-    let out = tokio::time::timeout(config.timeout, cmd.output())
-        .await
-        .map_err(|_| CodexError::Timeout(config.timeout.as_secs()))??;
+    let out = collect_bounded_output(
+        &mut cmd,
+        config.timeout,
+        cancel_rx,
+        DEFAULT_MAX_STDOUT_BYTES,
+        DEFAULT_MAX_STDERR_BYTES,
+    )
+    .await
+    .map_err(|e| match e {
+        ProcessRunError::Io(io) => CodexError::Io(io),
+        ProcessRunError::Timeout(s) => CodexError::Timeout(s),
+        ProcessRunError::Cancelled => CodexError::Cancelled,
+    })?;
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -188,20 +230,57 @@ pub async fn run_exec(config: &CodexExecConfig) -> Result<CodexRunResult, CodexE
         });
     }
 
-    let parsed = parse_codex_jsonl(&stdout);
+    let parsed = parse_codex_jsonl_strict(&stdout);
+    if let Some(err_msg) = parsed.terminal_error {
+        let lower = err_msg.to_lowercase();
+        if lower.contains("not logged in")
+            || lower.contains("unauthorized")
+            || lower.contains("401")
+            || lower.contains("authentication")
+        {
+            return Err(CodexError::Unauthorized(err_msg));
+        }
+        return Err(CodexError::Failed {
+            code: exit_code,
+            stderr: err_msg,
+        });
+    }
+    if parsed.events_count == 0 && parsed.invalid_lines > 0 {
+        return Err(CodexError::InvalidOutput(format!(
+            "{} non-JSON line(s) with 0 valid JSONL events",
+            parsed.invalid_lines
+        )));
+    }
+    if !parsed.has_completion && parsed.assistant_text.is_empty() {
+        return Err(CodexError::InvalidOutput(
+            "incomplete output: no completion event or agent_message".into(),
+        ));
+    }
+
     Ok(CodexRunResult {
-        session_id: parsed.0,
-        assistant_text: parsed.1,
-        events_count: parsed.2,
+        session_id: parsed.session_id,
+        assistant_text: parsed.assistant_text,
+        events_count: parsed.events_count,
         exit_code,
     })
 }
 
-/// Parses `codex exec --json` JSONL events to extract thread/session ID and final agent message.
-pub fn parse_codex_jsonl(stdout: &str) -> (Option<String>, String, usize) {
+struct ParsedCodexJsonl {
+    session_id: Option<String>,
+    assistant_text: String,
+    events_count: usize,
+    invalid_lines: usize,
+    terminal_error: Option<String>,
+    has_completion: bool,
+}
+
+fn parse_codex_jsonl_strict(stdout: &str) -> ParsedCodexJsonl {
     let mut session_id: Option<String> = None;
     let mut last_message = String::new();
     let mut events_count = 0usize;
+    let mut invalid_lines = 0usize;
+    let mut terminal_error: Option<String> = None;
+    let mut has_completion = false;
 
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -209,6 +288,7 @@ pub fn parse_codex_jsonl(stdout: &str) -> (Option<String>, String, usize) {
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            invalid_lines += 1;
             continue;
         };
         events_count += 1;
@@ -223,23 +303,47 @@ pub fn parse_codex_jsonl(stdout: &str) -> (Option<String>, String, usize) {
             }
         }
 
-        // Standard Codex JSONL item.completed with item.type == "agent_message"
-        if val.get("type").and_then(Value::as_str) == Some("item.completed")
+        let ftype = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if ftype == "error" || ftype == "turn.failed" {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .and_then(Value::as_str)
+                .or_else(|| val.get("message").and_then(Value::as_str))
+                .unwrap_or("codex provider error");
+            terminal_error = Some(msg.to_string());
+        }
+        if ftype == "turn.completed" {
+            has_completion = true;
+        }
+
+        if ftype == "item.completed"
             && val.pointer("/item/type").and_then(Value::as_str) == Some("agent_message")
         {
             if let Some(txt) = val.pointer("/item/text").and_then(Value::as_str) {
                 last_message = txt.to_string();
+                has_completion = true;
             }
         } else if let Some(res) = val.get("result").and_then(Value::as_str) {
             last_message = res.to_string();
+            has_completion = true;
         }
     }
 
-    if last_message.is_empty() && events_count == 0 {
-        last_message = stdout.trim().to_string();
+    ParsedCodexJsonl {
+        session_id,
+        assistant_text: last_message,
+        events_count,
+        invalid_lines,
+        terminal_error,
+        has_completion,
     }
+}
 
-    (session_id, last_message, events_count)
+/// Parses `codex exec --json` JSONL events to extract thread/session ID and final agent message.
+pub fn parse_codex_jsonl(stdout: &str) -> (Option<String>, String, usize) {
+    let p = parse_codex_jsonl_strict(stdout);
+    (p.session_id, p.assistant_text, p.events_count)
 }
 
 #[cfg(test)]
@@ -258,5 +362,17 @@ mod tests {
         assert_eq!(sid.as_deref(), Some("th_01abc"));
         assert_eq!(text, "Added add() and tests.");
         assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn rejects_invalid_jsonl_and_turn_failed_event() {
+        let bad = parse_codex_jsonl_strict("not json\n");
+        assert_eq!(bad.events_count, 0);
+        assert_eq!(bad.invalid_lines, 1);
+
+        let err_evt = parse_codex_jsonl_strict(
+            "{\"type\":\"thread.started\",\"thread_id\":\"th-1\"}\n{\"type\":\"turn.failed\",\"message\":\"unauthorized\"}\n",
+        );
+        assert_eq!(err_evt.terminal_error.as_deref(), Some("unauthorized"));
     }
 }

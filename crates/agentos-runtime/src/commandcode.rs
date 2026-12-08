@@ -1,3 +1,6 @@
+use crate::process::{
+    collect_bounded_output, ProcessRunError, DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -5,6 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Command;
+use tokio::sync::watch;
 
 #[derive(Debug, Error)]
 pub enum CommandCodeError {
@@ -14,11 +18,20 @@ pub enum CommandCodeError {
     #[error("Command Code process error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Command Code invalid arguments: {0}")]
+    InvalidArgs(String),
+
     #[error("Command Code authentication required (run `commandcode login`): {0}")]
     Unauthorized(String),
 
     #[error("Command Code timed out after {0}s")]
     Timeout(u64),
+
+    #[error("Command Code execution cancelled")]
+    Cancelled,
+
+    #[error("Command Code returned invalid or incomplete output: {0}")]
+    InvalidOutput(String),
 
     #[error("Command Code exited with status {code}: {stderr}")]
     Failed { code: i32, stderr: String },
@@ -165,27 +178,52 @@ pub async fn commandcode_authenticated() -> Result<bool, CommandCodeError> {
 pub async fn run_headless_config(
     config: &CommandCodeConfig,
 ) -> Result<CommandCodeRunResult, CommandCodeError> {
+    run_headless_config_with_cancel(config, None).await
+}
+
+/// Runs Command Code in headless `-p` NDJSON mode with cancellation, bounded output, and strict JSONL verification.
+pub async fn run_headless_config_with_cancel(
+    config: &CommandCodeConfig,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<CommandCodeRunResult, CommandCodeError> {
+    if config.prompt.trim().is_empty() || config.prompt.contains('\0') {
+        return Err(CommandCodeError::InvalidArgs(
+            "prompt must be non-empty and contain no NUL bytes".into(),
+        ));
+    }
+    if config.max_turns == 0 {
+        return Err(CommandCodeError::InvalidArgs(
+            "max_turns must be >= 1".into(),
+        ));
+    }
+    if config.timeout.as_secs() == 0 {
+        return Err(CommandCodeError::InvalidArgs(
+            "timeout must be >= 1s".into(),
+        ));
+    }
+    if !config.cwd.is_dir() {
+        return Err(CommandCodeError::InvalidArgs(format!(
+            "cwd does not exist or is not a directory: {}",
+            config.cwd.display()
+        )));
+    }
+
     let bin = match &config.binary_path {
         Some(p) => p.clone(),
         None => find_commandcode_binary().ok_or(CommandCodeError::BinaryNotFound)?,
     };
 
     let mut cmd = Command::new(bin);
-    cmd.current_dir(&config.cwd)
-        .args([
-            "-p",
-            &config.prompt,
-            "--output-format",
-            "json",
-            "--max-turns",
-            &config.max_turns.to_string(),
-            "--skip-onboarding",
-            "--no-auto-update",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.current_dir(&config.cwd).args([
+        "-p",
+        &config.prompt,
+        "--output-format",
+        "json",
+        "--max-turns",
+        &config.max_turns.to_string(),
+        "--skip-onboarding",
+        "--no-auto-update",
+    ]);
 
     if let Some(ref m) = config.model {
         cmd.args(["--model", m]);
@@ -197,9 +235,20 @@ pub async fn run_headless_config(
         cmd.args(["--permission-mode", pm]);
     }
 
-    let out = tokio::time::timeout(config.timeout, cmd.output())
-        .await
-        .map_err(|_| CommandCodeError::Timeout(config.timeout.as_secs()))??;
+    let out = collect_bounded_output(
+        &mut cmd,
+        config.timeout,
+        cancel_rx,
+        DEFAULT_MAX_STDOUT_BYTES,
+        DEFAULT_MAX_STDERR_BYTES,
+    )
+    .await
+    .map_err(|e| match e {
+        ProcessRunError::Io(io) => CommandCodeError::Io(io),
+        ProcessRunError::Timeout(s) => CommandCodeError::Timeout(s),
+        ProcessRunError::Cancelled => CommandCodeError::Cancelled,
+    })?;
+
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let exit_code = out.status.code().unwrap_or(1);
@@ -218,11 +267,36 @@ pub async fn run_headless_config(
         });
     }
 
-    let (session_id, assistant_text, events_count) = parse_commandcode_ndjson(&stdout);
+    let parsed = parse_commandcode_ndjson_strict(&stdout)?;
+    if let Some(err_msg) = parsed.terminal_error {
+        let lower = err_msg.to_lowercase();
+        if lower.contains("not authenticated")
+            || lower.contains("unauthorized")
+            || lower.contains("401")
+        {
+            return Err(CommandCodeError::Unauthorized(err_msg));
+        }
+        return Err(CommandCodeError::Failed {
+            code: exit_code,
+            stderr: err_msg,
+        });
+    }
+    if parsed.events_count == 0 && parsed.invalid_lines > 0 {
+        return Err(CommandCodeError::InvalidOutput(format!(
+            "{} non-JSON line(s) with 0 valid NDJSON events",
+            parsed.invalid_lines
+        )));
+    }
+    if !parsed.has_completion && parsed.assistant_text.is_empty() {
+        return Err(CommandCodeError::InvalidOutput(
+            "incomplete output: no result event or assistant text".into(),
+        ));
+    }
+
     Ok(CommandCodeRunResult {
-        session_id,
-        assistant_text,
-        events_count,
+        session_id: parsed.session_id,
+        assistant_text: parsed.assistant_text,
+        events_count: parsed.events_count,
         exit_code,
     })
 }
@@ -244,10 +318,25 @@ pub async fn run_headless(
     Ok(run_headless_config(&cfg).await?.assistant_text)
 }
 
-pub fn parse_commandcode_ndjson(stdout: &str) -> (Option<String>, String, usize) {
+#[derive(Debug, Clone)]
+struct ParsedCommandCodeNdjson {
+    session_id: Option<String>,
+    assistant_text: String,
+    events_count: usize,
+    invalid_lines: usize,
+    terminal_error: Option<String>,
+    has_completion: bool,
+}
+
+fn parse_commandcode_ndjson_strict(
+    stdout: &str,
+) -> Result<ParsedCommandCodeNdjson, CommandCodeError> {
     let mut session_id: Option<String> = None;
     let mut final_text = String::new();
     let mut events_count = 0usize;
+    let mut invalid_lines = 0usize;
+    let mut terminal_error: Option<String> = None;
+    let mut has_completion = false;
 
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -255,6 +344,7 @@ pub fn parse_commandcode_ndjson(stdout: &str) -> (Option<String>, String, usize)
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            invalid_lines += 1;
             continue;
         };
         events_count += 1;
@@ -267,14 +357,46 @@ pub fn parse_commandcode_ndjson(stdout: &str) -> (Option<String>, String, usize)
                 session_id = Some(sid.to_string());
             }
         }
+        let ftype = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let is_err = val.get("is_error").and_then(Value::as_bool) == Some(true)
+            || ftype == "error"
+            || matches!(
+                val.get("status").and_then(Value::as_str),
+                Some("error" | "failed")
+            );
+        if is_err {
+            let msg = val
+                .get("error")
+                .or_else(|| val.get("message"))
+                .or_else(|| val.get("result"))
+                .and_then(Value::as_str)
+                .unwrap_or("provider error event");
+            terminal_error = Some(msg.to_string());
+        }
+        if ftype == "result" {
+            has_completion = true;
+        }
         if let Some(res) = val.get("result").and_then(Value::as_str) {
             final_text = res.to_string();
+            has_completion = true;
         }
     }
-    if final_text.is_empty() {
-        final_text = stdout.trim().to_string();
+
+    Ok(ParsedCommandCodeNdjson {
+        session_id,
+        assistant_text: final_text,
+        events_count,
+        invalid_lines,
+        terminal_error,
+        has_completion,
+    })
+}
+
+pub fn parse_commandcode_ndjson(stdout: &str) -> (Option<String>, String, usize) {
+    match parse_commandcode_ndjson_strict(stdout) {
+        Ok(p) => (p.session_id, p.assistant_text, p.events_count),
+        Err(_) => (None, String::new(), 0),
     }
-    (session_id, final_text, events_count)
 }
 
 #[cfg(test)]
@@ -302,5 +424,18 @@ mod tests {
         assert_eq!(sid.as_deref(), Some("cc-sess-42"));
         assert_eq!(text, "Change verified");
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn rejects_invalid_jsonl_and_provider_error_even_on_exit_zero() {
+        let bad = parse_commandcode_ndjson_strict("not-json\nstill-not-json\n").unwrap();
+        assert_eq!(bad.events_count, 0);
+        assert_eq!(bad.invalid_lines, 2);
+
+        let err_evt = parse_commandcode_ndjson_strict(
+            "{\"type\":\"system\",\"session_id\":\"cc-1\"}\n{\"type\":\"error\",\"error\":\"401 unauthorized\"}\n",
+        )
+        .unwrap();
+        assert_eq!(err_evt.terminal_error.as_deref(), Some("401 unauthorized"));
     }
 }

@@ -7,3 +7,15 @@ capabilities = ["headless-print", "json-stream", "acp", "worktrees", "max-turns"
 limitations = ["On Windows, `cmd` resolves to system32\\cmd.exe; invoke `commandcode.cmd` or `command-code.cmd`"]
 windows_binaries = ["commandcode.cmd", "command-code.cmd", "cmdc.cmd"]
 unix_binaries = ["commandcode", "cmd"]
+implementation_status = "active"
+merge_strategy = "separate_file"
+compatibility = "Command Code CLI headless NDJSON and ACP on Windows, macOS, Linux"
+managed_files = ["adapters/commandcode/instructions.md"]
+validation_rules = ["max_bytes:4096", "no_credentials"]
+restrictions = ["never_copy_commandcode_session_tokens"]
+
+[[targets]]
+root = "agentos_home"
+path = "adapters/commandcode/instructions.md"
+source = "instructions/global.md"
+kind = "separate_file"

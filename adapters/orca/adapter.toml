@@ -6,3 +6,15 @@ platforms = ["windows", "macos"]
 capabilities = ["bot-roster", "worktrees", "automations"]
 limitations = ["Bot description field capped at 200 chars; compiled via scripts/build-prompts.ps1"]
 compiler_script = "scripts/build-prompts.ps1"
+implementation_status = "partial"
+merge_strategy = "read_only_reference"
+compatibility = "Orca desktop/CLI bot compiler on Windows and macOS; compiled via scripts/build-prompts.ps1"
+managed_files = ["bots/*.md", "shared/*.md"]
+validation_rules = ["description_max_chars:200", "no_credentials"]
+restrictions = ["do_not_overwrite_user_orca_bots_without_explicit_install"]
+
+[[targets]]
+root = "target_home"
+path = ".orca/bots"
+source = "bots"
+kind = "reference_only"

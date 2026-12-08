@@ -1,8 +1,10 @@
+pub mod adapters;
 pub mod agents;
 pub mod config;
 pub mod error;
 pub mod init;
 pub mod paths;
+pub mod policy;
 pub mod profiles;
 pub mod redact;
 pub mod routing;

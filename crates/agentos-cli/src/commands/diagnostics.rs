@@ -10,12 +10,15 @@ use agentos_core::init::init_project;
 use agentos_core::paths::AgentOsPaths;
 use agentos_core::profiles::{apply_project_profiles, find_profile, list_profiles, ProfileKind};
 use agentos_core::routing::{
-    load_budgets, load_model_tiers, load_providers, load_routing_rules, resolve_route_detailed,
-    HarnessCandidate, ModelAuthStatus, RouteRequest,
+    load_budgets, load_model_registry, load_model_tiers, load_providers, load_routing_rules,
+    resolve_route_with_models, FinancialRestriction, HarnessCandidate, ModelAuthStatus,
+    ModelAvailability, RouteRequest,
 };
 use agentos_core::skills::{discover_repo_skills, validate_repo_skills};
 use agentos_core::state::StateStore;
-use agentos_core::sync::{apply_sync, plan_sync, rollback_sync_with_options, SyncActionKind};
+use agentos_core::sync::{
+    apply_sync, plan_sync, recover_interrupted_sync, rollback_sync_with_options, SyncActionKind,
+};
 use agentos_core::tools::{
     check_exclusions, load_tool_manifests, load_tools_lock, verify_tool, ToolStatus,
 };
@@ -364,6 +367,18 @@ pub fn cmd_sync(
     json_out: bool,
 ) -> anyhow::Result<u8> {
     let store = StateStore::open(&paths.state_db_path())?;
+    if args.recover {
+        let rec = recover_interrupted_sync(paths, &store, None)?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&rec)?);
+        } else {
+            println!(
+                "Recovered interrupted sync '{}': restored={}, removed={}, cleaned={}",
+                rec.tx_id, rec.restored_entries, rec.removed_entries, rec.backup_dir_cleaned
+            );
+        }
+        return Ok(0);
+    }
     let plan = plan_sync(paths, &store, skills_only)?;
 
     if !args.apply || args.dry_run {
@@ -417,7 +432,7 @@ pub fn cmd_rollback(
     json_out: bool,
 ) -> anyhow::Result<u8> {
     let store = StateStore::open(&paths.state_db_path())?;
-    let restored_id = rollback_sync_with_options(&store, args.id.as_deref(), args.force)?;
+    let restored_id = rollback_sync_with_options(paths, &store, args.id.as_deref(), args.force)?;
     if json_out {
         println!(
             "{}",
@@ -735,6 +750,7 @@ pub async fn cmd_route(
     let rules = load_routing_rules(&paths.repo_root)?;
     let tiers = load_model_tiers(&paths.repo_root)?;
     let budgets = load_budgets(&paths.repo_root)?;
+    let mut registry = load_model_registry(&paths.repo_root)?;
     let resolved_cfg = resolve_config(
         &paths.repo_root,
         Some(&paths.user_config_path()),
@@ -746,6 +762,11 @@ pub async fn cmd_route(
     )?;
 
     let omp_bin = omp::find_omp_binary().is_some();
+    let omp_live_models = if omp_bin {
+        omp::list_models(None).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let omp_auth = if omp_bin {
         !omp::authorized_providers().await.is_empty()
     } else {
@@ -766,6 +787,46 @@ pub async fn cmd_route(
         false
     };
 
+    // Enrich registry entries ONLY with real local verification evidence (never infer catalog-wide auth).
+    for entry in &mut registry {
+        if entry.harness == "omp" {
+            if let Some(live) = omp_live_models.iter().find(|m| {
+                m.selector == entry.id || (m.provider == entry.provider && m.id == entry.id)
+            }) {
+                entry.known_availability = ModelAvailability::Available;
+                if matches!(
+                    live.access_state,
+                    agentos_runtime::ModelAccessState::Authorized
+                        | agentos_runtime::ModelAccessState::Verified
+                ) {
+                    entry.auth_status = ModelAuthStatus::Verified;
+                    entry.verification_evidence =
+                        Some("omp models --json + omp usage accounts".into());
+                } else {
+                    entry.auth_status = ModelAuthStatus::Discovered;
+                }
+            }
+        }
+    }
+
+    let omp_usable: Vec<String> = registry
+        .iter()
+        .filter(|m| {
+            m.harness == "omp"
+                && matches!(
+                    m.auth_status,
+                    ModelAuthStatus::Authorized | ModelAuthStatus::Verified
+                )
+                && m.verification_evidence.is_some()
+        })
+        .map(|m| m.id.clone())
+        .collect();
+    let cc_paid_only = registry
+        .iter()
+        .filter(|m| m.harness == "commandcode")
+        .all(|m| m.financial_restriction != FinancialRestriction::IncludedInSubscription)
+        && registry.iter().any(|m| m.harness == "commandcode");
+
     let candidates = vec![
         HarnessCandidate {
             harness: "omp".into(),
@@ -784,7 +845,7 @@ pub async fn cmd_route(
                 "json-stream".into(),
             ],
             paid_overage_required: false,
-            usable_models: Vec::new(),
+            usable_models: omp_usable,
         },
         HarnessCandidate {
             harness: "commandcode".into(),
@@ -802,7 +863,7 @@ pub async fn cmd_route(
                 "max-turns".into(),
                 "worktrees".into(),
             ],
-            paid_overage_required: false,
+            paid_overage_required: cc_paid_only,
             usable_models: Vec::new(),
         },
         HarnessCandidate {
@@ -834,7 +895,8 @@ pub async fn cmd_route(
         allow_paid_overage: resolved_cfg.effective.security.paid_overage,
     };
 
-    let decision = resolve_route_detailed(&rules, &tiers, &budgets, &req, &candidates)?;
+    let decision =
+        resolve_route_with_models(&rules, &tiers, &budgets, &req, &candidates, &registry)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&decision)?);
     } else {
@@ -843,8 +905,12 @@ pub async fn cmd_route(
         println!("  Tier       : {}", decision.tier);
         println!("  Reasoning  : {}", decision.reasoning_level);
         println!(
-            "  Selected   : {} ({})",
-            decision.selected_harness, decision.auth_status
+            "  Selected   : {} ({}) [status={:?}]",
+            decision.selected_harness, decision.auth_status, decision.resolution_status
+        );
+        println!(
+            "  Model      : {}",
+            decision.selected_model.as_deref().unwrap_or("unresolved")
         );
         println!(
             "  Fallbacks  : {}",

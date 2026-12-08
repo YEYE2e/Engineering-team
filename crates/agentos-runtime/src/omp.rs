@@ -2,6 +2,7 @@ use crate::frame::{
     encode_jsonl, validate_utf8_line, FrameError, OmpFrameDecoder, DEFAULT_MAX_FRAME_BYTES,
     DEFAULT_MAX_REASSEMBLED_BYTES,
 };
+use crate::process::{configure_process_group, kill_process_tree};
 use crate::{DiscoveredModel, ModelAccessState, RunEvent, RunResult};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -269,6 +270,7 @@ impl OmpRpcClient {
             cmd.arg("--no-session");
         }
 
+        configure_process_group(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -604,6 +606,12 @@ impl OmpRpcClient {
         cancel_rx: Option<&mut watch::Receiver<bool>>,
         event_tx: mpsc::Sender<RunEvent>,
     ) -> Result<RunResult, OmpError> {
+        if message.trim().is_empty() || message.contains('\0') {
+            return Err(OmpError::RpcCommand {
+                command: "prompt".into(),
+                message: "prompt must be non-empty and contain no NUL bytes".into(),
+            });
+        }
         let req_id = self
             .send_raw(json!({
                 "type": "prompt",
@@ -636,10 +644,12 @@ impl OmpRpcClient {
             tokio::select! {
                 _ = &mut deadline => {
                     let _ = self.abort().await;
+                    kill_process_tree(&mut self.child).await;
                     return Err(OmpError::Timeout(timeout.as_secs()));
                 }
                 _ = cancel_fut => {
                     let _ = self.abort().await;
+                    kill_process_tree(&mut self.child).await;
                     return Err(OmpError::Cancelled);
                 }
                 frame = self.read_next_frame() => {
@@ -699,7 +709,7 @@ impl OmpRpcClient {
                             if final_status == "aborted" || final_status == "cancelled" {
                                 return Err(OmpError::Cancelled);
                             }
-                            if final_status == "error" || final_status == "failed" {
+                            if final_status != "completed" && final_status != "completed_locally" {
                                 let err = frame.get("error").and_then(Value::as_str).unwrap_or("prompt failed");
                                 return Err(classify_rpc_error("prompt", err));
                             }
@@ -734,6 +744,12 @@ impl OmpRpcClient {
     where
         F: FnMut(RunEvent),
     {
+        if message.trim().is_empty() || message.contains('\0') {
+            return Err(OmpError::RpcCommand {
+                command: "prompt".into(),
+                message: "prompt must be non-empty and contain no NUL bytes".into(),
+            });
+        }
         let req_id = self
             .send_raw(json!({
                 "type": "prompt",
@@ -766,10 +782,12 @@ impl OmpRpcClient {
             tokio::select! {
                 _ = &mut deadline => {
                     let _ = self.abort().await;
+                    kill_process_tree(&mut self.child).await;
                     return Err(OmpError::Timeout(timeout.as_secs()));
                 }
                 _ = cancel_fut => {
                     let _ = self.abort().await;
+                    kill_process_tree(&mut self.child).await;
                     return Err(OmpError::Cancelled);
                 }
                 frame = self.read_next_frame() => {
@@ -830,7 +848,7 @@ impl OmpRpcClient {
                             if final_status == "aborted" || final_status == "cancelled" {
                                 return Err(OmpError::Cancelled);
                             }
-                            if final_status == "error" || final_status == "failed" {
+                            if final_status != "completed" && final_status != "completed_locally" {
                                 let err = frame.get("error").and_then(Value::as_str).unwrap_or("prompt failed");
                                 return Err(classify_rpc_error("prompt", err));
                             }
@@ -861,8 +879,7 @@ impl OmpRpcClient {
         match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
             Ok(Ok(_)) => Ok(()),
             _ => {
-                let _ = self.child.kill().await;
-                let _ = self.child.wait().await;
+                kill_process_tree(&mut self.child).await;
                 Ok(())
             }
         }
