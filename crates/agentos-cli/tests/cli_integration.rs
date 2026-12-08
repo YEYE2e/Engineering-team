@@ -135,7 +135,7 @@ fn cli_help_version_and_catalog_commands() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("0.1.4"));
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
 
     agentos_cmd(&home, &target)
         .args(["skills", "validate", "--json"])
@@ -679,6 +679,134 @@ fn run_failure_modes_finalize_session_and_run_state() {
             run.status
         );
     }
+}
+
+#[test]
+fn route_and_run_dry_run_agree_on_fallback_harness_model_and_reasoning() {
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let test_repo = setup_verified_test_repo();
+    // Override models.toml so commandcode has no authorized model while omp has an advertised standard model.
+    std::fs::write(
+        test_repo.path().join("config/models.toml"),
+        r#"[tiers.fast]
+description = "fast"
+default_thinking = "low"
+max_context_hint = 128000
+
+[tiers.standard]
+description = "standard"
+default_thinking = "medium"
+max_context_hint = 256000
+
+[[models]]
+id = "deepseek/deepseek-v4.1-flash"
+provider = "command-code"
+harness = "commandcode"
+access_method = "subscription_cli"
+tier = "fast"
+capabilities = ["headless-print", "json-stream"]
+supported_reasoning_levels = ["low"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+
+[[models]]
+id = "openai-codex/gpt-5.3-codex"
+provider = "openai-codex"
+harness = "omp"
+access_method = "subscription_oauth"
+tier = "standard"
+capabilities = ["rpc", "streaming", "sessions", "json-stream"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "advertised"
+known_availability = "unknown"
+"#,
+    )
+    .unwrap();
+
+    // Only authorize omp standard model (not commandcode), so worker+balanced must fall back from commandcode -> omp coherently.
+    std::fs::write(
+        home.path().join("authorized-models.toml"),
+        r#"
+[[authorized_models]]
+id = "openai-codex/gpt-5.3-codex"
+provider = "openai-codex"
+harness = "omp"
+access_method = "subscription_oauth"
+financial_restriction = "included_in_subscription"
+status = "authorized"
+evidence = "cli integration fallback coherence test"
+"#,
+    )
+    .unwrap();
+
+    let mock_omp = create_mock_omp_script(&bin_dir);
+    let mock_cc = create_mock_worker_script(&bin_dir, "commandcode", "cc-1", work.path(), "m1.txt");
+    let mock_codex = create_mock_worker_script(&bin_dir, "codex", "cx-1", work.path(), "m2.txt");
+
+    let route_out = agentos_cmd_with_repo(test_repo.path(), &home, &target)
+        .env("AGENTOS_OMP_BIN", &mock_omp)
+        .env("AGENTOS_COMMANDCODE_BIN", &mock_cc)
+        .env("AGENTOS_CODEX_BIN", &mock_codex)
+        .args([
+            "route",
+            "--role",
+            "worker",
+            "--profile",
+            "balanced",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let route_json: serde_json::Value = serde_json::from_slice(&route_out).unwrap();
+    assert_eq!(route_json["resolution_status"], "resolved");
+    assert_eq!(route_json["selected_harness"], "omp");
+    assert_eq!(route_json["selected_provider"], "openai-codex");
+    assert_eq!(route_json["selected_model"], "openai-codex/gpt-5.3-codex");
+    assert_eq!(route_json["reasoning_level"], "medium");
+
+    let run_out = agentos_cmd_with_repo(test_repo.path(), &home, &target)
+        .env("AGENTOS_OMP_BIN", &mock_omp)
+        .env("AGENTOS_COMMANDCODE_BIN", &mock_cc)
+        .env("AGENTOS_CODEX_BIN", &mock_codex)
+        .args([
+            "run",
+            "--dry-run",
+            "--json",
+            "--role",
+            "worker",
+            "--profile",
+            "balanced",
+            "--cwd",
+            &work.path().to_string_lossy(),
+            "verify consistency",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let run_json: serde_json::Value = serde_json::from_slice(&run_out).unwrap();
+    assert_eq!(
+        run_json["policy"]["runtime"],
+        route_json["selected_harness"]
+    );
+    assert_eq!(
+        run_json["policy"]["provider"],
+        route_json["selected_provider"]
+    );
+    assert_eq!(run_json["policy"]["model"], route_json["selected_model"]);
+    assert_eq!(
+        run_json["policy"]["reasoning"],
+        route_json["reasoning_level"]
+    );
 }
 
 fn create_mock_omp_script(dir: &TempDir) -> PathBuf {

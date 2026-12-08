@@ -942,6 +942,12 @@ pub async fn cmd_route(
             "  Model      : {}",
             decision.selected_model.as_deref().unwrap_or("unresolved")
         );
+        if let Some(ref prov) = decision.selected_provider {
+            println!("  Provider   : {prov}");
+        }
+        if let Some(fin) = decision.financial_restriction {
+            println!("  Billing    : {fin:?}");
+        }
         println!(
             "  Fallbacks  : {}",
             if decision.fallbacks.is_empty() {

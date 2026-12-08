@@ -2,8 +2,8 @@ use crate::config::ResolvedConfig;
 use crate::error::{AgentOsError, Result};
 use crate::routing::{
     load_budgets, load_model_registry, load_model_tiers, load_providers, load_routing_rules,
-    FinancialRestriction, ModelAuthStatus, ModelAvailability, ModelRegistryEntry, RouteDecision,
-    RouteResolutionStatus,
+    same_provider_model_id, validate_route_decision, FinancialRestriction, ModelAuthStatus,
+    ModelAvailability, ModelRegistryEntry, RouteDecision, RouteResolutionStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -232,13 +232,17 @@ pub fn resolve_execution_policy(
             .unwrap_or_else(|| "internal-defaults".into()),
     );
 
-    // Merge catalog models with verified live-probe entries (never infer auth for unverified models).
+    // Merge catalog models with verified live-probe entries using full identity + tier
+    // (never infer auth for unverified models).
     let mut effective_models = catalog_models;
     for vm in &overrides.verified_models {
-        if let Some(existing) = effective_models
-            .iter_mut()
-            .find(|m| m.harness == vm.harness && m.id == vm.id)
-        {
+        if let Some(existing) = effective_models.iter_mut().find(|m| {
+            m.harness == vm.harness
+                && m.provider == vm.provider
+                && m.id == vm.id
+                && m.access_method == vm.access_method
+                && m.tier == vm.tier
+        }) {
             *existing = vm.clone();
         } else {
             effective_models.push(vm.clone());
@@ -253,26 +257,61 @@ pub fn resolve_execution_policy(
     let (model, provider, model_source, provider_source) = if let Some(ref model_id) =
         requested_model
     {
-        let entry = effective_models
+        let matching_entries: Vec<&ModelRegistryEntry> = effective_models
+            .iter()
+            .filter(|m| {
+                m.harness == runtime && same_provider_model_id(&m.provider, &m.id, model_id)
+            })
+            .collect();
+
+        if matching_entries.is_empty() {
+            return Err(
+                if let Some(other) = effective_models
+                    .iter()
+                    .find(|m| same_provider_model_id(&m.provider, &m.id, model_id))
+                {
+                    AgentOsError::Validation(format!(
+                        "model '{model_id}' is registered for runtime '{}', not '{runtime}'",
+                        other.harness
+                    ))
+                } else {
+                    AgentOsError::Validation(format!(
+                        "unknown model '{model_id}' for runtime '{runtime}'; declare it in config/models.toml"
+                    ))
+                },
+            );
+        }
+
+        // Reject ambiguous selectors matching multiple distinct (provider, id, access_method) identities.
+        let mut distinct_identities: Vec<(&str, &str, &str)> = Vec::new();
+        for m in &matching_entries {
+            let ident = (m.provider.as_str(), m.id.as_str(), m.access_method.as_str());
+            if !distinct_identities.contains(&ident) {
+                distinct_identities.push(ident);
+            }
+        }
+        if distinct_identities.len() > 1 {
+            let desc = distinct_identities
                 .iter()
-                .find(|m| {
-                    m.harness == runtime
-                        && (m.id == *model_id || format!("{}/{}", m.provider, m.id) == *model_id)
-                })
-                .ok_or_else(|| {
-                    if let Some(other) = effective_models.iter().find(|m| {
-                        m.id == *model_id || format!("{}/{}", m.provider, m.id) == *model_id
-                    }) {
-                        AgentOsError::Validation(format!(
-                            "model '{model_id}' is registered for runtime '{}', not '{runtime}'",
-                            other.harness
-                        ))
-                    } else {
-                        AgentOsError::Validation(format!(
-                            "unknown model '{model_id}' for runtime '{runtime}'; declare it in config/models.toml"
-                        ))
-                    }
-                })?;
+                .map(|(p, id, am)| format!("{p}:{id} ({am})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AgentOsError::Validation(format!(
+                "ambiguous model selector '{model_id}' for runtime '{runtime}': matches {desc}"
+            )));
+        }
+
+        let entry = matching_entries
+            .iter()
+            .copied()
+            .find(|m| {
+                matches!(
+                    m.auth_status,
+                    ModelAuthStatus::Authorized | ModelAuthStatus::Verified
+                ) && m.verification_evidence.is_some()
+                    && m.known_availability == ModelAvailability::Available
+            })
+            .unwrap_or(matching_entries[0]);
 
         if !providers.iter().any(|p| p.id == entry.provider) {
             return Err(AgentOsError::Config(format!(
@@ -350,36 +389,36 @@ pub fn resolve_execution_policy(
                 decision.rationale, AUTHORIZED_MODELS_HINT
             )));
         }
-        let selected_model = decision.selected_model.clone().ok_or_else(|| {
-            AgentOsError::Unauthorized(format!(
-                "router produced no concrete model for runtime '{runtime}'. {AUTHORIZED_MODELS_HINT}"
-            ))
-        })?;
-        if let Some(ref p) = decision.selected_provider {
-            if !providers.iter().any(|prov| &prov.id == p) {
-                return Err(AgentOsError::Config(format!(
-                    "routed provider '{p}' is not declared in config/providers.toml"
-                )));
-            }
-        }
-        let ev = decision.verification_evidence.as_deref().unwrap_or("");
-        if ev.starts_with("local-config:") {
+        // Re-validate full harness/provider/model/access_method/financial/auth coherence
+        // against the effective catalog before constructing ExecutionPolicy.
+        let validated_entry =
+            validate_route_decision(decision, &providers, &effective_models, allow_paid_overage)?;
+
+        let ev = validated_entry
+            .verification_evidence
+            .as_deref()
+            .unwrap_or("");
+        if validated_entry.auth_status == ModelAuthStatus::Authorized
+            || ev.starts_with("local-config:")
+        {
             provenance.insert(
                 "model_authorization".into(),
                 "local-config:authorized-models.toml".into(),
             );
             limitations.push(format!(
-                "model '{selected_model}' is locally authorized via authorized-models.toml (not live-verified by execution); quota availability is not guaranteed"
+                "model '{}' is locally authorized via authorized-models.toml (not live-verified by execution); quota availability is not guaranteed",
+                validated_entry.id
             ));
         } else {
             provenance.insert("model_authorization".into(), "verified-evidence".into());
             limitations.push(format!(
-                "model '{selected_model}' prior verification evidence does not permanently guarantee live quota availability at execution time"
+                "model '{}' prior verification evidence does not permanently guarantee live quota availability at execution time",
+                validated_entry.id
             ));
         }
         (
-            Some(selected_model),
-            decision.selected_provider.clone(),
+            Some(validated_entry.id.clone()),
+            Some(validated_entry.provider.clone()),
             "router".to_string(),
             "router".to_string(),
         )
@@ -406,10 +445,16 @@ pub fn resolve_execution_policy(
             .map(|t| t.default_thinking.clone())
             .unwrap_or_else(|| "medium".into()),
     };
+    let routed_reasoning = overrides
+        .route_decision
+        .as_ref()
+        .filter(|d| !d.reasoning_level.is_empty())
+        .map(|d| d.reasoning_level.clone());
     let reasoning = overrides
         .reasoning
         .clone()
         .or_else(|| prev.map(|p| p.reasoning.clone()))
+        .or_else(|| routed_reasoning.clone())
         .unwrap_or(default_reasoning);
     provenance.insert(
         "reasoning".into(),
@@ -417,6 +462,8 @@ pub fn resolve_execution_policy(
             "cli-override".into()
         } else if prev.is_some() {
             "session-restored".into()
+        } else if routed_reasoning.is_some() {
+            "router".into()
         } else {
             format!("profile:{profile}")
         },
@@ -682,17 +729,32 @@ pub fn resolve_execution_policy(
             .unwrap_or_else(|| "internal-defaults".into()),
     );
 
-    let fallback_harnesses = rules
-        .get("worker")
-        .map(|r| {
-            r.fallback_harnesses
+    let (fallback_harnesses, fallback_src) = if let Some(ref decision) = overrides.route_decision {
+        (
+            decision
+                .fallbacks
                 .iter()
                 .filter(|h| *h != &runtime)
                 .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    provenance.insert("fallback".into(), "config/routing.toml:worker".into());
+                .collect(),
+            format!("router:{}", decision.role),
+        )
+    } else {
+        (
+            rules
+                .get("worker")
+                .map(|r| {
+                    r.fallback_harnesses
+                        .iter()
+                        .filter(|h| *h != &runtime)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+            "config/routing.toml:worker".into(),
+        )
+    };
+    provenance.insert("fallback".into(), fallback_src);
     provenance.insert(
         "write_restrictions".into(),
         if effective_read_only {
@@ -795,6 +857,7 @@ mod tests {
             access_method: "subscription_oauth".into(),
             capabilities: vec!["rpc".into(), "json-stream".into()],
             tier: "standard".into(),
+            tiers: vec![],
             auth_status: ModelAuthStatus::Verified,
             verification_evidence: Some("test-evidence".into()),
             known_availability: ModelAvailability::Available,
@@ -811,6 +874,7 @@ mod tests {
             access_method: "subscription_oauth".into(),
             capabilities: vec!["exec-json".into(), "json-stream".into()],
             tier: "advanced".into(),
+            tiers: vec![],
             auth_status: ModelAuthStatus::Verified,
             verification_evidence: Some("test-evidence".into()),
             known_availability: ModelAvailability::Available,
@@ -1155,5 +1219,114 @@ mod tests {
             .limitations
             .iter()
             .any(|l| l.contains("does not permanently guarantee live quota")));
+    }
+
+    #[test]
+    fn rejects_inconsistent_route_decision_harness_model_mismatch() {
+        let tmp = setup_policy_repo();
+        let cfg =
+            resolve_config(tmp.path(), None, None, None, Some("balanced"), None, None).unwrap();
+
+        let bad_decision = RouteDecision {
+            role: "worker".into(),
+            tier: "standard".into(),
+            reasoning_level: "medium".into(),
+            selected_harness: "commandcode".into(),
+            auth_status: ModelAuthStatus::Verified,
+            resolution_status: RouteResolutionStatus::Resolved,
+            selected_model: Some("openai-codex/gpt-5.3-codex".into()),
+            selected_provider: Some("openai-codex".into()),
+            selected_access_method: Some("subscription_oauth".into()),
+            selected_capabilities: vec!["rpc".into()],
+            verification_evidence: Some("test-evidence".into()),
+            financial_restriction: Some(FinancialRestriction::IncludedInSubscription),
+            budget: None,
+            fallbacks: vec!["omp".into()],
+            rejected_candidates: vec![],
+            rejected_models: vec![],
+            rationale: "tampered".into(),
+        };
+
+        let err = resolve_execution_policy(
+            tmp.path(),
+            &cfg,
+            tmp.path(),
+            &PolicyOverrides {
+                verified_models: vec![verified_omp_model()],
+                route_decision: Some(bad_decision),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AgentOsError::Validation(_)));
+        assert!(err.to_string().contains("inconsistent RouteDecision"));
+    }
+
+    #[test]
+    fn route_decision_and_execution_policy_stay_consistent_on_reasoning_and_fallbacks() {
+        let tmp = setup_policy_repo();
+        let cfg =
+            resolve_config(tmp.path(), None, None, None, Some("balanced"), None, None).unwrap();
+        let omp_fast = ModelRegistryEntry {
+            id: "openai-codex/gpt-6.1-terra".into(),
+            provider: "openai-codex".into(),
+            harness: "omp".into(),
+            access_method: "subscription_oauth".into(),
+            capabilities: vec!["rpc".into(), "json-stream".into()],
+            tier: "fast".into(),
+            tiers: vec!["fast".into(), "standard".into()],
+            auth_status: ModelAuthStatus::Authorized,
+            verification_evidence: Some("local-config: test".into()),
+            known_availability: ModelAvailability::Available,
+            supported_reasoning_levels: vec!["low".into(), "medium".into()],
+            financial_restriction: FinancialRestriction::IncludedInSubscription,
+        };
+        let decision = RouteDecision {
+            role: "explorer".into(),
+            tier: "fast".into(),
+            reasoning_level: "low".into(),
+            selected_harness: "omp".into(),
+            auth_status: ModelAuthStatus::Authorized,
+            resolution_status: RouteResolutionStatus::Resolved,
+            selected_model: Some("openai-codex/gpt-6.1-terra".into()),
+            selected_provider: Some("openai-codex".into()),
+            selected_access_method: Some("subscription_oauth".into()),
+            selected_capabilities: vec!["rpc".into(), "json-stream".into()],
+            verification_evidence: Some("local-config: test".into()),
+            financial_restriction: Some(FinancialRestriction::IncludedInSubscription),
+            budget: None,
+            fallbacks: vec!["commandcode".into()],
+            rejected_candidates: vec![],
+            rejected_models: vec![],
+            rationale: "explorer -> omp".into(),
+        };
+        let policy = resolve_execution_policy(
+            tmp.path(),
+            &cfg,
+            tmp.path(),
+            &PolicyOverrides {
+                profile: Some("balanced".into()),
+                verified_models: vec![omp_fast],
+                route_decision: Some(decision),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(policy.runtime, "omp");
+        assert_eq!(policy.model.as_deref(), Some("openai-codex/gpt-6.1-terra"));
+        assert_eq!(policy.provider.as_deref(), Some("openai-codex"));
+        assert_eq!(policy.reasoning, "low");
+        assert_eq!(
+            policy.fallback.fallback_harnesses,
+            vec!["commandcode".to_string()]
+        );
+        assert_eq!(
+            policy.provenance.get("reasoning").map(String::as_str),
+            Some("router")
+        );
+        assert_eq!(
+            policy.provenance.get("fallback").map(String::as_str),
+            Some("router:explorer")
+        );
     }
 }
