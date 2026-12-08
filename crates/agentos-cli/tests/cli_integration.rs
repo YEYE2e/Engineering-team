@@ -135,7 +135,7 @@ fn cli_help_version_and_catalog_commands() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("0.1.3"));
+        .stdout(predicate::str::contains("0.1.4"));
 
     agentos_cmd(&home, &target)
         .args(["skills", "validate", "--json"])

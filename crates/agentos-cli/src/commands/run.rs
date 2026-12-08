@@ -56,7 +56,7 @@ pub async fn cmd_run(paths: &AgentOsPaths, args: &RunArgs, json_out: bool) -> an
     });
     let unified_timeout = unify_timeout_flags(args.timeout, args.max_time.as_deref())?;
 
-    let route_ctx = probe_routing_context(&paths.repo_root).await?;
+    let route_ctx = probe_routing_context(paths).await?;
     let route_decision = if args.model.is_none() {
         let filtered_candidates: Vec<_> = match &requested_runtime {
             Some(rt) => route_ctx
@@ -705,7 +705,7 @@ pub async fn cmd_resume(
         None,
     )?;
 
-    let route_ctx = probe_routing_context(&paths.repo_root).await?;
+    let route_ctx = probe_routing_context(paths).await?;
     let unified_timeout = unify_timeout_flags(args.timeout, args.max_time.as_deref())?;
 
     let policy = resolve_execution_policy(

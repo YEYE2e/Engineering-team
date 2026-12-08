@@ -1,6 +1,6 @@
 use agentos_core::error::AgentOsError;
 use agentos_core::paths::AgentOsPaths;
-use agentos_core::state::StateStore;
+use agentos_core::state::{PreviousSyncState, StateStore};
 use agentos_core::sync::{
     apply_sync, list_interrupted_syncs, plan_sync, recover_interrupted_sync, sha256_hex,
     JournalEntryState, SyncJournal, SyncJournalEntry, SyncLock, SyncTxStatus,
@@ -64,6 +64,7 @@ fn crash_child_holder() {
                 previous_sha256: Some(alpha_orig_sha),
                 new_sha256: sha256_hex(alpha_new),
                 state: JournalEntryState::Written,
+                previous_sync_state: PreviousSyncState::Absent,
             },
             SyncJournalEntry {
                 target_path: beta_dest.to_string_lossy().to_string(),
@@ -77,6 +78,7 @@ fn crash_child_holder() {
                 previous_sha256: None,
                 new_sha256: sha256_hex(beta_new),
                 state: JournalEntryState::Written,
+                previous_sync_state: PreviousSyncState::Absent,
             },
         ],
     };

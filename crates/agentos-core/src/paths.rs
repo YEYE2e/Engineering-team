@@ -38,6 +38,10 @@ impl AgentOsPaths {
     pub fn user_config_path(&self) -> PathBuf {
         self.agentos_home.join("config.toml")
     }
+
+    pub fn authorized_models_path(&self) -> PathBuf {
+        self.agentos_home.join("authorized-models.toml")
+    }
 }
 
 fn resolve_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {

@@ -10,7 +10,8 @@ use agentos_core::init::init_project;
 use agentos_core::paths::AgentOsPaths;
 use agentos_core::profiles::{apply_project_profiles, find_profile, list_profiles, ProfileKind};
 use agentos_core::routing::{
-    load_budgets, load_model_registry, load_model_tiers, load_providers, load_routing_rules,
+    apply_local_model_authorizations, load_budgets, load_local_authorized_models,
+    load_model_registry, load_model_tiers, load_providers, load_routing_rules,
     resolve_route_with_models, FinancialRestriction, HarnessCandidate, ModelAuthStatus,
     ModelAvailability, RouteRequest,
 };
@@ -27,7 +28,7 @@ use agentos_runtime::{codex, commandcode, omp};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub fn cmd_install(paths: &AgentOsPaths, json_out: bool) -> anyhow::Result<u8> {
     std::fs::create_dir_all(&paths.agentos_home)?;
@@ -754,11 +755,14 @@ pub struct ProbedRoutingContext {
 
 /// Probes local CLI availability and non-paid authentication/model evidence without making
 /// any paid API calls or inferring catalog-wide model access from a session login.
-pub async fn probe_routing_context(repo_root: &Path) -> anyhow::Result<ProbedRoutingContext> {
+pub async fn probe_routing_context(paths: &AgentOsPaths) -> anyhow::Result<ProbedRoutingContext> {
+    let repo_root = &paths.repo_root;
     let rules = load_routing_rules(repo_root)?;
     let tiers = load_model_tiers(repo_root)?;
     let budgets = load_budgets(repo_root)?;
+    let providers = load_providers(repo_root)?;
     let mut registry = load_model_registry(repo_root)?;
+    let local_auth = load_local_authorized_models(&paths.authorized_models_path())?;
 
     let omp_bin = omp::find_omp_binary().is_some();
     let omp_live_models = if omp_bin {
@@ -786,27 +790,23 @@ pub async fn probe_routing_context(repo_root: &Path) -> anyhow::Result<ProbedRou
         false
     };
 
-    // Enrich registry entries ONLY with real local verification evidence (never infer catalog-wide auth).
+    // Enrich registry entries ONLY with discovery/availability from OMP; never promote
+    // provider-level auth to model-level Authorized or Verified.
     for entry in &mut registry {
-        if entry.harness == "omp" {
-            if let Some(live) = omp_live_models.iter().find(|m| {
+        if entry.harness == "omp"
+            && omp_live_models.iter().any(|m| {
                 m.selector == entry.id || (m.provider == entry.provider && m.id == entry.id)
-            }) {
-                entry.known_availability = ModelAvailability::Available;
-                if matches!(
-                    live.access_state,
-                    agentos_runtime::ModelAccessState::Authorized
-                        | agentos_runtime::ModelAccessState::Verified
-                ) {
-                    entry.auth_status = ModelAuthStatus::Verified;
-                    entry.verification_evidence =
-                        Some("omp models --json + omp usage accounts".into());
-                } else {
-                    entry.auth_status = ModelAuthStatus::Discovered;
-                }
+            })
+        {
+            entry.known_availability = ModelAvailability::Available;
+            if entry.auth_status == ModelAuthStatus::Advertised {
+                entry.auth_status = ModelAuthStatus::Discovered;
             }
         }
     }
+
+    // Apply explicit user-configured per-model authorizations/verifications from <agentos_home>/authorized-models.toml.
+    apply_local_model_authorizations(&mut registry, &providers, &local_auth)?;
 
     let omp_usable: Vec<String> = registry
         .iter()
@@ -900,7 +900,7 @@ pub async fn cmd_route(
     args: &RouteArgs,
     json_out: bool,
 ) -> anyhow::Result<u8> {
-    let ctx = probe_routing_context(&paths.repo_root).await?;
+    let ctx = probe_routing_context(paths).await?;
     let resolved_cfg = resolve_config(
         &paths.repo_root,
         Some(&paths.user_config_path()),
@@ -968,7 +968,14 @@ pub async fn cmd_models(action: &ModelsSubcommand, json_out: bool) -> anyhow::Re
         } => {
             let mut models = omp::list_models(provider.as_deref()).await?;
             if *authorized_only {
-                models.retain(|m| m.access_state == agentos_runtime::ModelAccessState::Authorized);
+                models.retain(|m| {
+                    matches!(
+                        m.access_state,
+                        agentos_runtime::ModelAccessState::ProviderAuthenticated
+                            | agentos_runtime::ModelAccessState::Authorized
+                            | agentos_runtime::ModelAccessState::Verified
+                    )
+                });
             }
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&models)?);

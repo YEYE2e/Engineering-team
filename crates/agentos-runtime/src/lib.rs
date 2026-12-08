@@ -23,10 +23,11 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ModelAccessState {
     Advertised,
     Discovered,
+    ProviderAuthenticated,
     Authorized,
     Verified,
     Unavailable,

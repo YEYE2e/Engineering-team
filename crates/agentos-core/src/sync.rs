@@ -5,7 +5,7 @@ use crate::adapters::{
 use crate::error::{AgentOsError, Result};
 use crate::paths::{ensure_not_symlink, ensure_path_within_root, safe_join, AgentOsPaths};
 use crate::skills::discover_skill_resources;
-use crate::state::{BackupManifestEntry, StateStore};
+use crate::state::{BackupManifestEntry, PreviousSyncState, StateStore};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -114,6 +114,8 @@ pub struct SyncJournalEntry {
     pub previous_sha256: Option<String>,
     pub new_sha256: String,
     pub state: JournalEntryState,
+    #[serde(default)]
+    pub previous_sync_state: PreviousSyncState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +132,8 @@ pub struct SyncRecoveryResult {
     pub restored_entries: usize,
     pub removed_entries: usize,
     pub backup_dir_cleaned: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Exclusive OS-level filesystem lock preventing concurrent `sync` or `rollback` mutations
@@ -613,9 +617,15 @@ pub fn recover_interrupted_sync_with_options(
         Ok(())
     };
 
-    if let Err(err) =
-        revert_journal_entries(paths, store, &mut journal, force, Some(&mut revert_hook))
-    {
+    let mut warnings = Vec::new();
+    if let Err(err) = revert_journal_entries(
+        paths,
+        store,
+        &mut journal,
+        force,
+        &mut warnings,
+        Some(&mut revert_hook),
+    ) {
         journal.status = SyncTxStatus::RecoveryRequired;
         let _ = persist_journal(&journal, store);
         return Err(AgentOsError::Runtime(format!(
@@ -641,6 +651,7 @@ pub fn recover_interrupted_sync_with_options(
         restored_entries,
         removed_entries,
         backup_dir_cleaned,
+        warnings,
     })
 }
 
@@ -777,20 +788,26 @@ fn apply_sync_internal(
         }
     }
 
-    // Phase 2.5: Persist durable write-ahead journal BEFORE mutating any target.
-    let journal_entries: Vec<SyncJournalEntry> = staged
-        .iter()
-        .zip(prepared_backups.iter())
-        .map(|((item, _, was_created), backup_path)| SyncJournalEntry {
-            target_path: item.target_path.to_string_lossy().to_string(),
+    // Phase 2.5: Capture prior SQLite `sync_state` independently from disk and persist durable
+    // write-ahead journal BEFORE mutating any target or SQLite state.
+    let mut journal_entries: Vec<SyncJournalEntry> = Vec::with_capacity(staged.len());
+    for ((item, _, was_created), backup_path) in staged.iter().zip(prepared_backups.iter()) {
+        let target_key = item.target_path.to_string_lossy().to_string();
+        let previous_sync_state = match store.get_sync_state(&target_key)? {
+            Some(rec) => PreviousSyncState::Present(rec),
+            None => PreviousSyncState::Absent,
+        };
+        journal_entries.push(SyncJournalEntry {
+            target_path: target_key,
             source_path: item.source_path.to_string_lossy().to_string(),
             backup_path: backup_path.clone(),
             was_created: *was_created,
             previous_sha256: item.target_sha256.clone(),
             new_sha256: item.source_sha256.clone(),
             state: JournalEntryState::Pending,
-        })
-        .collect();
+            previous_sync_state,
+        });
+    }
 
     let mut journal = SyncJournal {
         tx_id: backup_id.clone(),
@@ -853,11 +870,13 @@ fn apply_sync_internal(
                 return Err(err);
             }
 
+            let mut warnings = Vec::new();
             match revert_journal_entries(
                 paths,
                 store,
                 &mut journal,
                 force,
+                &mut warnings,
                 hooks.on_rollback_entry.take(),
             ) {
                 Ok(()) => {
@@ -897,6 +916,7 @@ fn apply_sync_internal(
             previous_sha256: e.previous_sha256.clone(),
             new_sha256: e.new_sha256.clone(),
             source_path: e.source_path.clone(),
+            previous_sync_state: e.previous_sync_state.clone(),
         })
         .collect();
 
@@ -909,11 +929,13 @@ fn apply_sync_internal(
     })();
 
     if let Err(err) = commit_res {
+        let mut warnings = Vec::new();
         match revert_journal_entries(
             paths,
             store,
             &mut journal,
             force,
+            &mut warnings,
             hooks.on_rollback_entry.take(),
         ) {
             Ok(()) => {
@@ -974,11 +996,30 @@ fn persist_journal(journal: &SyncJournal, store: &StateStore) -> Result<()> {
     persist_journal_sqlite(journal, store)
 }
 
+fn restore_previous_sync_state(
+    store: &StateStore,
+    target_path: &str,
+    previous_sync_state: &PreviousSyncState,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    match previous_sync_state {
+        PreviousSyncState::Present(rec) => store.restore_sync_state(rec),
+        PreviousSyncState::Absent => store.remove_sync_state(target_path),
+        PreviousSyncState::UnknownLegacy => {
+            warnings.push(format!(
+                "legacy sync journal/manifest for '{target_path}' lacks prior SQLite sync_state evidence; cleared sync_state instead of assuming prior state"
+            ));
+            store.remove_sync_state(target_path)
+        }
+    }
+}
+
 fn revert_journal_entries(
     paths: &AgentOsPaths,
     store: &StateStore,
     journal: &mut SyncJournal,
     force: bool,
+    warnings: &mut Vec<String>,
     mut hook: Option<JournalEntryHook<'_>>,
 ) -> Result<()> {
     for idx in (0..journal.entries.len()).rev() {
@@ -992,11 +1033,11 @@ fn revert_journal_entries(
             cb(&journal.entries[idx])?;
         }
         let target_path = journal.entries[idx].target_path.clone();
-        let source_path = journal.entries[idx].source_path.clone();
         let backup_path = journal.entries[idx].backup_path.clone();
         let was_created = journal.entries[idx].was_created;
         let previous_sha256 = journal.entries[idx].previous_sha256.clone();
         let new_sha256 = journal.entries[idx].new_sha256.clone();
+        let previous_sync_state = journal.entries[idx].previous_sync_state.clone();
 
         let target = Path::new(&target_path);
         ensure_target_in_scope(paths, target)?;
@@ -1016,7 +1057,7 @@ fn revert_journal_entries(
                     let _ = std::fs::remove_dir(parent);
                 }
             }
-            store.remove_sync_state(&target_path)?;
+            restore_previous_sync_state(store, &target_path, &previous_sync_state, warnings)?;
         } else if let Some(ref bpath) = backup_path {
             let bp = Path::new(bpath);
             ensure_path_within_root(&paths.backups_dir(), bp)?;
@@ -1050,11 +1091,7 @@ fn revert_journal_entries(
                     target.display()
                 )));
             }
-            if let Some(ref prev_sha) = previous_sha256 {
-                store.set_sync_state(&target_path, &source_path, prev_sha)?;
-            } else {
-                store.remove_sync_state(&target_path)?;
-            }
+            restore_previous_sync_state(store, &target_path, &previous_sync_state, warnings)?;
         } else {
             return Err(AgentOsError::Validation(format!(
                 "sync journal entry missing backup_path for updated target {}",
@@ -1176,7 +1213,8 @@ fn rollback_sync_internal(
         }
     }
 
-    revert_manifest_entries(paths, store, &entries, on_entry)?;
+    let mut warnings = Vec::new();
+    revert_manifest_entries(paths, store, &entries, &mut warnings, on_entry)?;
     store.delete_backup_record(&id)?;
     let _ = store.delete_sync_transaction(&id);
     let bdir = paths.backups_dir().join(&id);
@@ -1190,6 +1228,7 @@ fn revert_manifest_entries(
     paths: &AgentOsPaths,
     store: &StateStore,
     entries: &[BackupManifestEntry],
+    warnings: &mut Vec<String>,
     mut on_entry: Option<RollbackEntryHook<'_>>,
 ) -> Result<()> {
     for (rev_idx, entry) in entries.iter().rev().enumerate() {
@@ -1206,16 +1245,22 @@ fn revert_manifest_entries(
                     let _ = std::fs::remove_dir(parent);
                 }
             }
-            store.remove_sync_state(&entry.target_path)?;
+            restore_previous_sync_state(
+                store,
+                &entry.target_path,
+                &entry.previous_sync_state,
+                warnings,
+            )?;
         } else if let Some(ref bpath) = entry.backup_path {
             let bp = Path::new(bpath);
             let bytes = std::fs::read(bp)?;
             atomic_write(target, &bytes)?;
-            if let Some(ref prev_sha) = entry.previous_sha256 {
-                store.set_sync_state(&entry.target_path, &entry.source_path, prev_sha)?;
-            } else {
-                store.remove_sync_state(&entry.target_path)?;
-            }
+            restore_previous_sync_state(
+                store,
+                &entry.target_path,
+                &entry.previous_sync_state,
+                warnings,
+            )?;
         }
     }
     Ok(())
@@ -1376,7 +1421,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("automatically rolled back"));
-        let dest = paths.target_home.join(".agents/skills/alpha/SKILL.md");
+        let dest = paths
+            .target_home
+            .join(".agents")
+            .join("skills")
+            .join("alpha")
+            .join("SKILL.md");
         assert!(!dest.exists());
         assert!(store
             .get_sync_sha(&dest.to_string_lossy())
@@ -1731,6 +1781,7 @@ mod tests {
                     previous_sha256: None,
                     new_sha256: "abc".into(),
                     source_path: "src".into(),
+                    previous_sync_state: PreviousSyncState::Absent,
                 }],
             )
             .unwrap();
@@ -1975,5 +2026,265 @@ mod tests {
             .agentos_home
             .join("adapters/commandcode/instructions.md")
             .exists());
+    }
+
+    #[test]
+    fn rollback_existing_unmanaged_file_without_prior_sqlite_restores_file_and_keeps_sqlite_none() {
+        let (_tmp, paths, store) = setup_demo_env(&[(
+            "skills/global/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: A.\n---\n# Alpha v2\n",
+        )]);
+        let dest = paths
+            .target_home
+            .join(".agents")
+            .join("skills")
+            .join("alpha")
+            .join("SKILL.md");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, "unmanaged original").unwrap();
+        let dest_key = dest.to_string_lossy().to_string();
+        assert_eq!(store.get_sync_state(&dest_key).unwrap(), None);
+
+        let plan = plan_sync(&paths, &store, true).unwrap();
+        assert_eq!(plan.conflicts, 1);
+        let res = apply_sync(&paths, &store, &plan, true).unwrap();
+        assert!(store.get_sync_state(&dest_key).unwrap().is_some());
+
+        rollback_sync(&paths, &store, res.backup_id.as_deref()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "unmanaged original"
+        );
+        assert_eq!(store.get_sync_state(&dest_key).unwrap(), None);
+    }
+
+    #[test]
+    fn rollback_and_fault_on_managed_file_restores_exact_prior_sqlite_record() {
+        let (_tmp, paths, store) = setup_demo_env(&[(
+            "skills/global/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: A.\n---\n# Alpha v1\n",
+        )]);
+        let plan1 = plan_sync(&paths, &store, true).unwrap();
+        apply_sync(&paths, &store, &plan1, false).unwrap();
+
+        let dest = paths
+            .target_home
+            .join(".agents")
+            .join("skills")
+            .join("alpha")
+            .join("SKILL.md");
+        let dest_key = dest.to_string_lossy().to_string();
+        let initial_state = store.get_sync_state(&dest_key).unwrap().unwrap();
+        let initial_content = std::fs::read_to_string(&dest).unwrap();
+
+        // Update source and inject fault after write before SQLite update
+        std::fs::write(
+            paths.repo_root.join("skills/global/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: A.\n---\n# Alpha v2\n",
+        )
+        .unwrap();
+        let plan2 = plan_sync(&paths, &store, true).unwrap();
+        let mut hook = |_idx: usize, _t: &Path| -> Result<()> {
+            Err(AgentOsError::Runtime(
+                "injected after_write_before_db".into(),
+            ))
+        };
+        apply_sync_internal(
+            &paths,
+            &store,
+            &plan2,
+            false,
+            SyncFaultHooks {
+                after_write_before_db: Some(&mut hook),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), initial_content);
+        assert_eq!(
+            store.get_sync_state(&dest_key).unwrap(),
+            Some(initial_state.clone())
+        );
+
+        // Apply v2 cleanly then manually rollback -> exact prior SQLite record restored
+        let plan3 = plan_sync(&paths, &store, true).unwrap();
+        let res3 = apply_sync(&paths, &store, &plan3, false).unwrap();
+        assert_ne!(
+            store.get_sync_state(&dest_key).unwrap().unwrap().sha256,
+            initial_state.sha256
+        );
+
+        rollback_sync(&paths, &store, res3.backup_id.as_deref()).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), initial_content);
+        assert_eq!(
+            store.get_sync_state(&dest_key).unwrap(),
+            Some(initial_state)
+        );
+    }
+
+    #[test]
+    fn rollback_after_external_edit_and_force_sync_restores_external_content_and_prior_sqlite() {
+        let (_tmp, paths, store) = setup_demo_env(&[(
+            "skills/global/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: A.\n---\n# Alpha v1\n",
+        )]);
+        let plan1 = plan_sync(&paths, &store, true).unwrap();
+        apply_sync(&paths, &store, &plan1, false).unwrap();
+
+        let dest = paths
+            .target_home
+            .join(".agents")
+            .join("skills")
+            .join("alpha")
+            .join("SKILL.md");
+        let dest_key = dest.to_string_lossy().to_string();
+        let prior_state = store.get_sync_state(&dest_key).unwrap().unwrap();
+
+        // User edits file externally before an authorized (--force) sync
+        std::fs::write(&dest, "user external pre-sync edit").unwrap();
+        let plan2 = plan_sync(&paths, &store, true).unwrap();
+        assert_eq!(plan2.conflicts, 1);
+        let res2 = apply_sync(&paths, &store, &plan2, true).unwrap();
+
+        rollback_sync(&paths, &store, res2.backup_id.as_deref()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "user external pre-sync edit"
+        );
+        assert_eq!(store.get_sync_state(&dest_key).unwrap(), Some(prior_state));
+    }
+
+    #[test]
+    fn legacy_journal_without_previous_sync_state_does_not_fabricate_sqlite_row_and_warns() {
+        let (_tmp, paths, store) = setup_demo_env(&[(
+            "skills/global/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: A.\n---\n# Alpha v2\n",
+        )]);
+        let dest = paths
+            .target_home
+            .join(".agents")
+            .join("skills")
+            .join("alpha")
+            .join("SKILL.md");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let orig = b"legacy unmanaged original";
+        let orig_sha = sha256_hex(orig);
+        let new_bytes = b"new synced bytes";
+        std::fs::write(&dest, new_bytes).unwrap();
+
+        let tx_id = "sync-legacy-001";
+        let bdir = paths.backups_dir().join(tx_id);
+        std::fs::create_dir_all(&bdir).unwrap();
+        let bak_path = bdir.join("0.bak");
+        std::fs::write(&bak_path, orig).unwrap();
+
+        // Legacy journal JSON without `previous_sync_state` field
+        let legacy_json = serde_json::json!({
+            "tx_id": tx_id,
+            "status": "applying",
+            "backup_dir": bdir,
+            "entries": [{
+                "target_path": dest.to_string_lossy(),
+                "source_path": paths.repo_root.join("skills/global/alpha/SKILL.md").to_string_lossy(),
+                "backup_path": bak_path.to_string_lossy(),
+                "was_created": false,
+                "previous_sha256": orig_sha,
+                "new_sha256": sha256_hex(new_bytes),
+                "state": "written"
+            }]
+        });
+        std::fs::write(
+            bdir.join("journal.json"),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let rec = recover_interrupted_sync(&paths, &store, Some(tx_id)).unwrap();
+        assert_eq!(rec.restored_entries, 1);
+        assert!(!rec.warnings.is_empty());
+        assert!(rec.warnings[0].contains("legacy sync journal"));
+        assert_eq!(std::fs::read(&dest).unwrap(), orig);
+        // Must NOT fabricate a sync_state row from previous_sha256
+        assert_eq!(store.get_sync_state(&dest.to_string_lossy()).unwrap(), None);
+    }
+
+    #[test]
+    fn partial_recovery_followed_by_second_attempt_restores_exact_sqlite_state() {
+        let (_tmp, paths, store) = setup_demo_env(&[
+            (
+                "skills/global/alpha/SKILL.md",
+                "---\nname: alpha\ndescription: A.\n---\n# Alpha v1\n",
+            ),
+            (
+                "skills/global/beta/SKILL.md",
+                "---\nname: beta\ndescription: B.\n---\n# Beta v1\n",
+            ),
+        ]);
+        // First sync alpha so alpha has a prior SQLite record, while beta does not exist yet
+        let plan1 = plan_sync(&paths, &store, true).unwrap();
+        apply_sync(&paths, &store, &plan1, false).unwrap();
+
+        let alpha_dest = paths
+            .target_home
+            .join(".agents")
+            .join("skills")
+            .join("alpha")
+            .join("SKILL.md");
+        let beta_dest = paths
+            .target_home
+            .join(".agents")
+            .join("skills")
+            .join("beta")
+            .join("SKILL.md");
+        let alpha_prior = store
+            .get_sync_state(&alpha_dest.to_string_lossy())
+            .unwrap()
+            .unwrap();
+
+        // Delete beta from disk and sync_state so beta is a newly created target, and update alpha
+        std::fs::remove_file(&beta_dest).unwrap();
+        store
+            .remove_sync_state(&beta_dest.to_string_lossy())
+            .unwrap();
+        std::fs::write(
+            paths.repo_root.join("skills/global/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: A.\n---\n# Alpha v2\n",
+        )
+        .unwrap();
+
+        let plan2 = plan_sync(&paths, &store, true).unwrap();
+        apply_sync_internal(
+            &paths,
+            &store,
+            &plan2,
+            false,
+            SyncFaultHooks {
+                simulate_crash_after_write_idx: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+
+        // Externally modify alpha so first recovery attempt fails after reverting beta, preserving backups
+        std::fs::write(&alpha_dest, "external edit blocking first recovery").unwrap();
+        assert!(recover_interrupted_sync(&paths, &store, None).is_err());
+        assert!(!beta_dest.exists());
+        assert_eq!(
+            store.get_sync_state(&beta_dest.to_string_lossy()).unwrap(),
+            None
+        );
+
+        // Second attempt with force=true completes recovery and restores alpha's exact prior SQLite record
+        let rec2 = recover_interrupted_sync_with_options(&paths, &store, None, true).unwrap();
+        assert_eq!(rec2.restored_entries, 1);
+        assert_eq!(rec2.removed_entries, 0);
+        assert_eq!(
+            store.get_sync_state(&alpha_dest.to_string_lossy()).unwrap(),
+            Some(alpha_prior)
+        );
+        assert_eq!(
+            store.get_sync_state(&beta_dest.to_string_lossy()).unwrap(),
+            None
+        );
     }
 }

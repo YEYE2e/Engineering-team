@@ -124,6 +124,25 @@ pub struct RejectedModel {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAuthorizedModel {
+    pub id: String,
+    pub provider: String,
+    pub harness: String,
+    pub access_method: String,
+    pub financial_restriction: FinancialRestriction,
+    pub status: ModelAuthStatus,
+    pub evidence: String,
+    #[serde(default)]
+    pub verified_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AuthorizedModelsFile {
+    #[serde(default)]
+    authorized_models: Vec<LocalAuthorizedModel>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ModelsFile {
     tiers: BTreeMap<String, TierSpec>,
@@ -257,6 +276,93 @@ pub fn load_routing_rules(repo_root: &Path) -> Result<BTreeMap<String, RoleRoute
     let parsed: RoutingFile = toml::from_str(&raw)
         .map_err(|e| AgentOsError::Config(format!("invalid {}: {e}", path.display())))?;
     Ok(parsed.roles)
+}
+
+/// Loads user-configured per-model authorizations from `<agentos_home>/authorized-models.toml`.
+/// Returns an empty list if the file does not exist; propagates parse/validation errors.
+pub fn load_local_authorized_models(path: &Path) -> Result<Vec<LocalAuthorizedModel>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let parsed: AuthorizedModelsFile = toml::from_str(&raw)
+        .map_err(|e| AgentOsError::Config(format!("invalid {}: {e}", path.display())))?;
+    Ok(parsed.authorized_models)
+}
+
+/// Applies explicit per-model authorizations/verifications from `authorized-models.toml`
+/// onto the catalog `registry`, validating provider metadata, `access_method`, and evidence.
+/// Distinguishes `Authorized` (explicit local user config) from `Verified` (execution-verified).
+pub fn apply_local_model_authorizations(
+    registry: &mut [ModelRegistryEntry],
+    providers: &[ProviderMetadata],
+    local: &[LocalAuthorizedModel],
+) -> Result<()> {
+    for item in local {
+        let prov = providers
+            .iter()
+            .find(|p| p.id == item.provider)
+            .ok_or_else(|| {
+                AgentOsError::Config(format!(
+                    "authorized-models.toml references unknown provider '{}' for model '{}'",
+                    item.provider, item.id
+                ))
+            })?;
+        if prov.access_method != item.access_method {
+            return Err(AgentOsError::Validation(format!(
+                "authorized-models.toml access_method '{}' for model '{}' does not match provider '{}' access_method '{}'",
+                item.access_method, item.id, item.provider, prov.access_method
+            )));
+        }
+        if !matches!(
+            item.status,
+            ModelAuthStatus::Authorized
+                | ModelAuthStatus::Verified
+                | ModelAuthStatus::RateLimited
+                | ModelAuthStatus::Unavailable
+        ) {
+            return Err(AgentOsError::Validation(format!(
+                "authorized-models.toml status '{}' for model '{}' must be one of: authorized, verified, rate-limited, unavailable",
+                item.status, item.id
+            )));
+        }
+        if matches!(
+            item.status,
+            ModelAuthStatus::Authorized | ModelAuthStatus::Verified
+        ) && item.evidence.trim().is_empty()
+        {
+            return Err(AgentOsError::Validation(format!(
+                "authorized-models.toml model '{}' requires non-empty evidence",
+                item.id
+            )));
+        }
+
+        if let Some(entry) = registry.iter_mut().find(|m| {
+            m.harness == item.harness
+                && (m.id == item.id || format!("{}/{}", m.provider, m.id) == item.id)
+        }) {
+            entry.auth_status = item.status;
+            entry.financial_restriction = item.financial_restriction;
+            entry.verification_evidence = Some(match item.status {
+                ModelAuthStatus::Authorized => format!("local-config: {}", item.evidence.trim()),
+                ModelAuthStatus::Verified => {
+                    let ts = item.verified_at.as_deref().unwrap_or("unbounded-ts");
+                    format!("verified({ts}): {}", item.evidence.trim())
+                }
+                _ => item.evidence.trim().to_string(),
+            });
+            if item.status == ModelAuthStatus::Unavailable {
+                entry.known_availability = ModelAvailability::Unavailable;
+            } else if matches!(
+                item.status,
+                ModelAuthStatus::Authorized | ModelAuthStatus::Verified
+            ) && entry.known_availability == ModelAvailability::Unknown
+            {
+                entry.known_availability = ModelAvailability::Available;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Deterministically selects a harness, concrete model (when registry evidence is provided),
@@ -764,5 +870,194 @@ mod tests {
             Some("openai-codex/gpt-5.3-codex")
         );
         assert_eq!(d2.rejected_models.len(), 1);
+    }
+
+    fn test_providers() -> Vec<ProviderMetadata> {
+        vec![ProviderMetadata {
+            id: "openai-codex".into(),
+            name: "OpenAI Codex".into(),
+            access_method: "subscription_oauth".into(),
+            role_preference: vec!["worker".into()],
+            paid_overage: false,
+            cli_probe: "omp".into(),
+        }]
+    }
+
+    fn base_advertised_entry(id: &str, fin: FinancialRestriction) -> ModelRegistryEntry {
+        ModelRegistryEntry {
+            id: id.into(),
+            provider: "openai-codex".into(),
+            harness: "omp".into(),
+            access_method: "subscription_oauth".into(),
+            capabilities: vec!["json-stream".into()],
+            tier: "standard".into(),
+            auth_status: ModelAuthStatus::Advertised,
+            verification_evidence: None,
+            known_availability: ModelAvailability::Available,
+            supported_reasoning_levels: vec!["medium".into()],
+            financial_restriction: fin,
+        }
+    }
+
+    #[test]
+    fn authenticated_provider_does_not_promote_advertised_or_paid_or_rate_limited_models() {
+        let rules = sample_rules();
+        let candidates = vec![HarnessCandidate {
+            harness: "omp".into(),
+            available: true,
+            auth_status: ModelAuthStatus::Authorized,
+            capabilities: vec!["json-stream".into()],
+            paid_overage_required: false,
+            usable_models: vec![],
+        }];
+        let req = RouteRequest {
+            role: "worker".into(),
+            execution_profile: "balanced".into(),
+            required_capabilities: vec!["json-stream".into()],
+            reasoning_override: None,
+            allow_paid_overage: false,
+        };
+
+        // 1. Authenticated provider with only advertised/discovered models -> unresolved
+        let advertised = vec![base_advertised_entry(
+            "openai-codex/gpt-5.3-codex",
+            FinancialRestriction::IncludedInSubscription,
+        )];
+        let d_adv = resolve_route_with_models(
+            &rules,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &req,
+            &candidates,
+            &advertised,
+        )
+        .unwrap();
+        assert_eq!(d_adv.resolution_status, RouteResolutionStatus::Unresolved);
+        assert!(d_adv.selected_model.is_none());
+
+        // 2. Model not included in subscription (PaidOverageRequired) -> rejected
+        let mut paid_entry = base_advertised_entry(
+            "openai-codex/gpt-5.3-codex",
+            FinancialRestriction::PaidOverageRequired,
+        );
+        paid_entry.auth_status = ModelAuthStatus::Verified;
+        paid_entry.verification_evidence = Some("verified: probe".into());
+        let d_paid = resolve_route_with_models(
+            &rules,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &req,
+            &candidates,
+            &[paid_entry],
+        )
+        .unwrap();
+        assert_eq!(d_paid.resolution_status, RouteResolutionStatus::Unresolved);
+
+        // 3. RateLimited model -> rejected
+        let mut rl_entry = base_advertised_entry(
+            "openai-codex/gpt-5.3-codex",
+            FinancialRestriction::IncludedInSubscription,
+        );
+        rl_entry.auth_status = ModelAuthStatus::RateLimited;
+        rl_entry.verification_evidence = Some("429".into());
+        let d_rl = resolve_route_with_models(
+            &rules,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &req,
+            &candidates,
+            &[rl_entry],
+        )
+        .unwrap();
+        assert_eq!(d_rl.resolution_status, RouteResolutionStatus::Unresolved);
+
+        // 4. UnknownBilling -> rejected when paid_overage=false
+        let mut unk_entry = base_advertised_entry(
+            "openai-codex/gpt-5.3-codex",
+            FinancialRestriction::UnknownBilling,
+        );
+        unk_entry.auth_status = ModelAuthStatus::Authorized;
+        unk_entry.verification_evidence = Some("local-config: user".into());
+        let d_unk = resolve_route_with_models(
+            &rules,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &req,
+            &candidates,
+            &[unk_entry],
+        )
+        .unwrap();
+        assert_eq!(d_unk.resolution_status, RouteResolutionStatus::Unresolved);
+    }
+
+    #[test]
+    fn local_authorized_models_toml_grants_authorized_distinct_from_verified() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let auth_path = tmp.path().join("authorized-models.toml");
+        std::fs::write(
+            &auth_path,
+            r#"
+[[authorized_models]]
+id = "openai-codex/gpt-5.3-codex"
+provider = "openai-codex"
+harness = "omp"
+access_method = "subscription_oauth"
+financial_restriction = "included_in_subscription"
+status = "authorized"
+evidence = "user confirmed ChatGPT Plus plan"
+"#,
+        )
+        .unwrap();
+
+        let local = load_local_authorized_models(&auth_path).unwrap();
+        let providers = test_providers();
+        let mut registry = vec![base_advertised_entry(
+            "openai-codex/gpt-5.3-codex",
+            FinancialRestriction::IncludedInSubscription,
+        )];
+        apply_local_model_authorizations(&mut registry, &providers, &local).unwrap();
+
+        assert_eq!(registry[0].auth_status, ModelAuthStatus::Authorized);
+        assert!(registry[0]
+            .verification_evidence
+            .as_deref()
+            .unwrap()
+            .starts_with("local-config:"));
+
+        let rules = sample_rules();
+        let candidates = vec![HarnessCandidate {
+            harness: "omp".into(),
+            available: true,
+            auth_status: ModelAuthStatus::Authorized,
+            capabilities: vec!["json-stream".into()],
+            paid_overage_required: false,
+            usable_models: vec![],
+        }];
+        let req = RouteRequest {
+            role: "worker".into(),
+            execution_profile: "balanced".into(),
+            required_capabilities: vec!["json-stream".into()],
+            reasoning_override: None,
+            allow_paid_overage: false,
+        };
+        let decision = resolve_route_with_models(
+            &rules,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &req,
+            &candidates,
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(decision.resolution_status, RouteResolutionStatus::Resolved);
+        assert_eq!(
+            decision.selected_model.as_deref(),
+            Some("openai-codex/gpt-5.3-codex")
+        );
+        assert!(decision
+            .verification_evidence
+            .as_deref()
+            .unwrap()
+            .starts_with("local-config:"));
     }
 }

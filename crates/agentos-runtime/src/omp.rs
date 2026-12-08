@@ -269,7 +269,16 @@ pub async fn list_models(provider_filter: Option<&str>) -> Result<Vec<Discovered
     }
 
     let auth_providers = authorized_providers().await;
-    let parsed: Value = serde_json::from_slice(&out.stdout)
+    parse_omp_models_json(&out.stdout, &auth_providers)
+}
+
+/// Parses `omp models --json` output. Authentication of the parent provider yields
+/// `ModelAccessState::ProviderAuthenticated`, never model-level `Authorized` or `Verified`.
+pub fn parse_omp_models_json(
+    stdout: &[u8],
+    auth_providers: &HashSet<String>,
+) -> Result<Vec<DiscoveredModel>, OmpError> {
+    let parsed: Value = serde_json::from_slice(stdout)
         .map_err(|e| OmpError::Handshake(format!("invalid models json: {e}")))?;
 
     let arr = parsed
@@ -302,7 +311,7 @@ pub async fn list_models(provider_filter: Option<&str>) -> Result<Vec<Discovered
             .to_string();
         let context_window = m.get("contextWindow").and_then(Value::as_u64);
         let access_state = if auth_providers.contains(&provider) {
-            ModelAccessState::Authorized
+            ModelAccessState::ProviderAuthenticated
         } else {
             ModelAccessState::Discovered
         };
@@ -1141,5 +1150,24 @@ mod tests {
             .iter()
             .any(|t| matches!(t.as_str(), "write" | "edit" | "bash" | "eval")));
         client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn parse_omp_models_json_marks_provider_authenticated_not_model_authorized() {
+        let raw = br#"{
+            "models": [
+                { "provider": "openai-codex", "id": "gpt-5.3-codex", "selector": "openai-codex/gpt-5.3-codex", "name": "GPT-5.3 Codex" },
+                { "provider": "anthropic", "id": "claude-sonnet", "selector": "anthropic/claude-sonnet", "name": "Claude" }
+            ]
+        }"#;
+        let mut auth = HashSet::new();
+        auth.insert("openai-codex".to_string());
+        let parsed = parse_omp_models_json(raw, &auth).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].access_state,
+            ModelAccessState::ProviderAuthenticated
+        );
+        assert_eq!(parsed[1].access_state, ModelAccessState::Discovered);
     }
 }

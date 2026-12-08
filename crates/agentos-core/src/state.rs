@@ -75,6 +75,23 @@ pub struct CheckpointRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStateRecord {
+    pub target_path: String,
+    pub source_path: String,
+    pub sha256: String,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PreviousSyncState {
+    #[default]
+    UnknownLegacy,
+    Absent,
+    Present(SyncStateRecord),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifestEntry {
     pub target_path: String,
@@ -83,6 +100,8 @@ pub struct BackupManifestEntry {
     pub previous_sha256: Option<String>,
     pub new_sha256: String,
     pub source_path: String,
+    #[serde(default)]
+    pub previous_sync_state: PreviousSyncState,
 }
 
 pub struct StateStore {
@@ -444,6 +463,39 @@ impl StateStore {
             .prepare("SELECT sha256 FROM sync_state WHERE target_path = ?1")?;
         let mut rows = stmt.query_map(params![target_path], |row| row.get::<_, String>(0))?;
         Ok(rows.next().transpose()?)
+    }
+
+    pub fn get_sync_state(&self, target_path: &str) -> Result<Option<SyncStateRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT target_path, source_path, sha256, synced_at FROM sync_state WHERE target_path = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![target_path], |row| {
+            Ok(SyncStateRecord {
+                target_path: row.get(0)?,
+                source_path: row.get(1)?,
+                sha256: row.get(2)?,
+                synced_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn restore_sync_state(&self, record: &SyncStateRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sync_state (target_path, source_path, sha256, synced_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(target_path) DO UPDATE SET
+               source_path = excluded.source_path,
+               sha256 = excluded.sha256,
+               synced_at = excluded.synced_at",
+            params![
+                record.target_path,
+                record.source_path,
+                record.sha256,
+                record.synced_at
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn set_sync_state(&self, target_path: &str, source_path: &str, sha256: &str) -> Result<()> {

@@ -101,6 +101,8 @@ pub struct PolicyOverrides {
     pub route_decision: Option<RouteDecision>,
 }
 
+const AUTHORIZED_MODELS_HINT: &str = "To authorize a specific model without editing credentials or Rust code, add a [[authorized_models]] entry in <agentos_home>/authorized-models.toml with id, provider, harness, access_method, financial_restriction, status = \"authorized\", and evidence.";
+
 /// Parses a duration string (`"60"`, `"60s"`, `"5m"`, `"1h"`) into positive seconds.
 pub fn parse_duration_secs(raw: &str) -> Result<u64> {
     let trimmed = raw.trim();
@@ -302,9 +304,26 @@ pub fn resolve_execution_policy(
             || entry.known_availability != ModelAvailability::Available
         {
             return Err(AgentOsError::Unauthorized(format!(
-                    "model '{}' on runtime '{runtime}' is not verified/available (auth_status={}, availability={:?})",
-                    entry.id, entry.auth_status, entry.known_availability
-                )));
+                "model '{}' on runtime '{runtime}' is not authorized/verified (auth_status={}, availability={:?}). {}",
+                entry.id, entry.auth_status, entry.known_availability, AUTHORIZED_MODELS_HINT
+            )));
+        }
+
+        if entry.auth_status == ModelAuthStatus::Authorized {
+            provenance.insert(
+                "model_authorization".into(),
+                "local-config:authorized-models.toml".into(),
+            );
+            limitations.push(format!(
+                "model '{}' is locally authorized via authorized-models.toml (not live-verified by execution); quota availability is not guaranteed",
+                entry.id
+            ));
+        } else {
+            provenance.insert("model_authorization".into(), "verified-evidence".into());
+            limitations.push(format!(
+                "model '{}' prior verification evidence does not permanently guarantee live quota availability at execution time",
+                entry.id
+            ));
         }
 
         let src = if overrides.model.is_some() {
@@ -327,13 +346,13 @@ pub fn resolve_execution_policy(
         }
         if decision.resolution_status != RouteResolutionStatus::Resolved {
             return Err(AgentOsError::Unauthorized(format!(
-                "router could not resolve a verified model for runtime '{runtime}': {}",
-                decision.rationale
+                "router could not resolve an authorized/verified model for runtime '{runtime}': {}. {}",
+                decision.rationale, AUTHORIZED_MODELS_HINT
             )));
         }
         let selected_model = decision.selected_model.clone().ok_or_else(|| {
             AgentOsError::Unauthorized(format!(
-                "router produced no concrete model for runtime '{runtime}'"
+                "router produced no concrete model for runtime '{runtime}'. {AUTHORIZED_MODELS_HINT}"
             ))
         })?;
         if let Some(ref p) = decision.selected_provider {
@@ -343,6 +362,21 @@ pub fn resolve_execution_policy(
                 )));
             }
         }
+        let ev = decision.verification_evidence.as_deref().unwrap_or("");
+        if ev.starts_with("local-config:") {
+            provenance.insert(
+                "model_authorization".into(),
+                "local-config:authorized-models.toml".into(),
+            );
+            limitations.push(format!(
+                "model '{selected_model}' is locally authorized via authorized-models.toml (not live-verified by execution); quota availability is not guaranteed"
+            ));
+        } else {
+            provenance.insert("model_authorization".into(), "verified-evidence".into());
+            limitations.push(format!(
+                "model '{selected_model}' prior verification evidence does not permanently guarantee live quota availability at execution time"
+            ));
+        }
         (
             Some(selected_model),
             decision.selected_provider.clone(),
@@ -351,8 +385,8 @@ pub fn resolve_execution_policy(
         )
     } else {
         return Err(AgentOsError::Unauthorized(format!(
-                "no verified model or resolved route decision for runtime '{runtime}'; refusing silent runtime default"
-            )));
+            "no authorized/verified model or resolved route decision for runtime '{runtime}'; refusing silent runtime default. {AUTHORIZED_MODELS_HINT}"
+        )));
     };
 
     provenance.insert("model".into(), model_source);
@@ -1049,5 +1083,77 @@ mod tests {
         assert_eq!(parse_duration_secs("1h").unwrap(), 3600);
         assert!(parse_duration_secs("0").is_err());
         assert!(parse_duration_secs("abc").is_err());
+    }
+
+    #[test]
+    fn unauthorized_error_explains_authorized_models_toml_and_distinguishes_verified() {
+        let tmp = setup_policy_repo();
+        let cfg = resolve_config(tmp.path(), None, None, None, None, None, None).unwrap();
+
+        let err = resolve_execution_policy(
+            tmp.path(),
+            &cfg,
+            tmp.path(),
+            &PolicyOverrides {
+                runtime: Some("omp".into()),
+                model: Some("openai-codex/gpt-5.3-codex".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AgentOsError::Unauthorized(_)));
+        assert!(err.to_string().contains("authorized-models.toml"));
+
+        let mut local_auth = verified_omp_model();
+        local_auth.auth_status = ModelAuthStatus::Authorized;
+        local_auth.verification_evidence = Some("local-config: user plan".into());
+
+        let pol_auth = resolve_execution_policy(
+            tmp.path(),
+            &cfg,
+            tmp.path(),
+            &PolicyOverrides {
+                runtime: Some("omp".into()),
+                model: Some("openai-codex/gpt-5.3-codex".into()),
+                verified_models: vec![local_auth],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pol_auth
+                .provenance
+                .get("model_authorization")
+                .map(String::as_str),
+            Some("local-config:authorized-models.toml")
+        );
+        assert!(pol_auth
+            .limitations
+            .iter()
+            .any(|l| l.contains("not live-verified by execution")));
+
+        let pol_ver = resolve_execution_policy(
+            tmp.path(),
+            &cfg,
+            tmp.path(),
+            &PolicyOverrides {
+                runtime: Some("omp".into()),
+                model: Some("openai-codex/gpt-5.3-codex".into()),
+                verified_models: vec![verified_omp_model()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pol_ver
+                .provenance
+                .get("model_authorization")
+                .map(String::as_str),
+            Some("verified-evidence")
+        );
+        assert!(pol_ver
+            .limitations
+            .iter()
+            .any(|l| l.contains("does not permanently guarantee live quota")));
     }
 }
