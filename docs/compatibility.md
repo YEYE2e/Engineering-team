@@ -5,7 +5,7 @@
 | Platform | Verification Status | Notes |
 |---|---|---|
 | **Windows 11 (x86_64 MSVC)** | **Verified locally** | Built & tested with `rustc 1.100.1` + VS BuildTools MSVC (`cargo fmt`, `clippy`, `test`, `release --locked`, live tool/provider probes, 5x benchmark) |
-| **macOS (Apple Silicon)** | **Designed / CI-configured — NOT YET EXECUTED** | Portable path handling, Unix `0o111` executable bit checks, `safe_join` Unix symlink test, `bootstrap/install.sh`, and GitHub Actions `macos-14` matrix implemented; awaiting live run on macOS runner or physical Mac |
+| **macOS (Apple Silicon)** | **Designed / CI-configured — NOT YET EXECUTED** | Portable path handling, Unix `0o111` executable bit checks, `safe_join` Unix symlink test, `bootstrap/install.sh`, and GitHub Actions `macos-15` matrix implemented; awaiting live run on macOS runner or physical Mac |
 
 ## Harness & Worker Matrix
 

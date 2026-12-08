@@ -1,12 +1,13 @@
 use crate::cli::{ResumeArgs, RunArgs, RunRuntime, SessionsSubcommand};
-use crate::commands::diagnostics::read_project_profiles;
+use crate::commands::diagnostics::{probe_routing_context, read_project_profiles};
 use agentos_core::config::resolve_config;
 use agentos_core::error::AgentOsError;
 use agentos_core::paths::{ensure_not_symlink, AgentOsPaths};
 use agentos_core::policy::{
-    resolve_execution_policy, BudgetMode, ExecutionPolicy, PolicyOverrides,
+    parse_duration_secs, resolve_execution_policy, BudgetMode, ExecutionPolicy, PolicyOverrides,
 };
 use agentos_core::redact::redact_secrets;
+use agentos_core::routing::{resolve_route_with_models, RouteRequest};
 use agentos_core::state::{SessionMetadata, StateStore};
 use agentos_core::sync::sha256_hex;
 use agentos_runtime::codex::{self, CodexError, CodexExecConfig};
@@ -48,10 +49,41 @@ pub async fn cmd_run(paths: &AgentOsPaths, args: &RunArgs, json_out: bool) -> an
         None,
     )?;
 
-    let runtime_name = match args.runtime {
-        RunRuntime::Omp => "omp",
-        RunRuntime::Commandcode => "commandcode",
-        RunRuntime::Codex => "codex",
+    let requested_runtime = args.runtime.map(|r| match r {
+        RunRuntime::Omp => "omp".to_string(),
+        RunRuntime::Commandcode => "commandcode".to_string(),
+        RunRuntime::Codex => "codex".to_string(),
+    });
+    let unified_timeout = unify_timeout_flags(args.timeout, args.max_time.as_deref())?;
+
+    let route_ctx = probe_routing_context(&paths.repo_root).await?;
+    let route_decision = if args.model.is_none() {
+        let filtered_candidates: Vec<_> = match &requested_runtime {
+            Some(rt) => route_ctx
+                .candidates
+                .iter()
+                .filter(|c| &c.harness == rt)
+                .cloned()
+                .collect(),
+            None => route_ctx.candidates.clone(),
+        };
+        let req = RouteRequest {
+            role: args.role.clone(),
+            execution_profile: resolved.effective.general.default_profile.clone(),
+            required_capabilities: Vec::new(),
+            reasoning_override: args.effort.clone(),
+            allow_paid_overage: resolved.effective.security.paid_overage,
+        };
+        Some(resolve_route_with_models(
+            &route_ctx.rules,
+            &route_ctx.tiers,
+            &route_ctx.budgets,
+            &req,
+            &filtered_candidates,
+            &route_ctx.registry,
+        )?)
+    } else {
+        None
     };
 
     let policy = resolve_execution_policy(
@@ -59,15 +91,18 @@ pub async fn cmd_run(paths: &AgentOsPaths, args: &RunArgs, json_out: bool) -> an
         &resolved,
         &canon_cwd,
         &PolicyOverrides {
-            runtime: Some(runtime_name.to_string()),
+            runtime: requested_runtime,
             model: args.model.clone(),
             reasoning: args.effort.clone(),
             profile: exec_profile.map(String::from),
-            max_time_secs: args.timeout,
+            max_time_secs: unified_timeout,
             max_turns: args.max_turns,
             max_cost_usd: args.max_cost,
             read_only: args.read_only,
             allow_policy_override: args.allow_policy_override,
+            previous_policy: None,
+            verified_models: route_ctx.registry,
+            route_decision,
         },
     )?;
 
@@ -76,7 +111,6 @@ pub async fn cmd_run(paths: &AgentOsPaths, args: &RunArgs, json_out: bool) -> an
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let run_id = Uuid::new_v4().to_string();
-    let minimal_cfg = paths.repo_root.join("adapters/omp/minimal-config.yml");
 
     if args.dry_run {
         if json_out {
@@ -153,8 +187,8 @@ pub async fn cmd_run(paths: &AgentOsPaths, args: &RunArgs, json_out: bool) -> an
         let _ = cancel_tx.send(true);
     });
 
-    match args.runtime {
-        RunRuntime::Commandcode => {
+    match policy.runtime.as_str() {
+        "commandcode" => {
             let cfg = CommandCodeConfig {
                 binary_path: None,
                 cwd: canon_cwd.clone(),
@@ -249,7 +283,7 @@ pub async fn cmd_run(paths: &AgentOsPaths, args: &RunArgs, json_out: bool) -> an
                 }
             }
         }
-        RunRuntime::Codex => {
+        "codex" => {
             let cfg = CodexExecConfig {
                 binary_path: None,
                 cwd: canon_cwd.clone(),
@@ -345,32 +379,33 @@ pub async fn cmd_run(paths: &AgentOsPaths, args: &RunArgs, json_out: bool) -> an
                 }
             }
         }
-        RunRuntime::Omp => {
+        _ => {
             let omp_max_cost = match policy.budget.mode {
                 BudgetMode::MonetaryCap { max_cost_usd } => Some(max_cost_usd),
                 _ => None,
             };
-            let omp_max_time = args
-                .max_time
-                .clone()
-                .or_else(|| Some(policy.max_time_secs.to_string()));
+            let minimal_cfg = if args.minimal {
+                resolve_omp_minimal_config(paths)
+            } else {
+                None
+            };
 
             let launch = OmpLaunchConfig {
                 binary_path: None,
                 cwd: Some(canon_cwd.clone()),
-                minimal_config: if args.minimal && minimal_cfg.is_file() {
-                    Some(minimal_cfg)
-                } else {
-                    None
-                },
+                minimal_config: minimal_cfg,
                 session_id: Some(agentos_session_id.clone()),
                 session_dir: args.session_dir.clone(),
                 model: policy.model.clone(),
                 thinking: Some(policy.reasoning.clone()),
-                max_time: omp_max_time,
+                max_time: Some(policy.max_time_secs.to_string()),
                 max_cost: omp_max_cost,
                 minimal_flags: args.minimal,
                 no_session: false,
+                read_only: policy.write_restrictions.read_only,
+                allowed_tools: policy.permissions.tool_restrictions.clone(),
+                approval_mode: Some(policy.permissions.harness_permission_mode.clone()),
+                no_pty: policy.write_restrictions.read_only,
             };
 
             let mut client = match OmpRpcClient::spawn(&launch, Duration::from_secs(30)).await {
@@ -641,10 +676,15 @@ pub async fn cmd_resume(
         .into());
     }
 
-    let restored_policy_prev: Option<ExecutionPolicy> = existing
-        .policy_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str(raw).ok());
+    let restored_policy_prev: Option<ExecutionPolicy> = match existing.policy_json.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(raw).map_err(|e| {
+            AgentOsError::Validation(format!(
+                "corrupt stored policy_json for session '{}': {e}",
+                existing.id
+            ))
+        })?),
+        _ => None,
+    };
 
     let proj_toml = effective_cwd.join(".agentos").join("project.toml");
     let (machine, domain, proj_exec) = read_project_profiles(&proj_toml);
@@ -665,26 +705,8 @@ pub async fn cmd_resume(
         None,
     )?;
 
-    let effective_model = args
-        .model
-        .clone()
-        .or_else(|| existing.model.clone())
-        .or_else(|| restored_policy_prev.as_ref().and_then(|p| p.model.clone()));
-    let effective_reasoning = args
-        .effort
-        .clone()
-        .or_else(|| existing.reasoning.clone())
-        .or_else(|| restored_policy_prev.as_ref().map(|p| p.reasoning.clone()));
-    let effective_read_only = args.read_only
-        || restored_policy_prev
-            .as_ref()
-            .is_some_and(|p| p.write_restrictions.read_only);
-    let effective_max_cost = restored_policy_prev
-        .as_ref()
-        .and_then(|p| match p.budget.mode {
-            BudgetMode::MonetaryCap { max_cost_usd } => Some(max_cost_usd),
-            _ => None,
-        });
+    let route_ctx = probe_routing_context(&paths.repo_root).await?;
+    let unified_timeout = unify_timeout_flags(args.timeout, args.max_time.as_deref())?;
 
     let policy = resolve_execution_policy(
         &paths.repo_root,
@@ -692,14 +714,17 @@ pub async fn cmd_resume(
         &effective_cwd,
         &PolicyOverrides {
             runtime: Some(existing.runtime.clone()),
-            model: effective_model,
-            reasoning: effective_reasoning,
+            model: args.model.clone().or_else(|| existing.model.clone()),
+            reasoning: args.effort.clone().or_else(|| existing.reasoning.clone()),
             profile: exec_profile.map(String::from),
-            max_time_secs: args.timeout,
-            max_turns: restored_policy_prev.as_ref().and_then(|p| p.max_turns),
-            max_cost_usd: effective_max_cost,
-            read_only: effective_read_only,
+            max_time_secs: unified_timeout,
+            max_turns: None,
+            max_cost_usd: None,
+            read_only: args.read_only,
             allow_policy_override: args.allow_policy_override,
+            previous_policy: restored_policy_prev,
+            verified_models: route_ctx.registry,
+            route_decision: None,
         },
     )?;
 
@@ -753,7 +778,11 @@ pub async fn cmd_resume(
         return Ok(0);
     }
 
-    let minimal_cfg = paths.repo_root.join("adapters/omp/minimal-config.yml");
+    let minimal_cfg = if args.minimal {
+        resolve_omp_minimal_config(paths)
+    } else {
+        None
+    };
     let omp_max_cost = match policy.budget.mode {
         BudgetMode::MonetaryCap { max_cost_usd } => Some(max_cost_usd),
         _ => None,
@@ -761,22 +790,19 @@ pub async fn cmd_resume(
     let launch = OmpLaunchConfig {
         binary_path: None,
         cwd: Some(effective_cwd.clone()),
-        minimal_config: if args.minimal && minimal_cfg.is_file() {
-            Some(minimal_cfg)
-        } else {
-            None
-        },
+        minimal_config: minimal_cfg,
         session_id: None,
         session_dir: restored_session_dir.clone(),
         model: policy.model.clone(),
         thinking: Some(policy.reasoning.clone()),
-        max_time: args
-            .max_time
-            .clone()
-            .or_else(|| Some(policy.max_time_secs.to_string())),
+        max_time: Some(policy.max_time_secs.to_string()),
         max_cost: omp_max_cost,
         minimal_flags: args.minimal,
         no_session: false,
+        read_only: policy.write_restrictions.read_only,
+        allowed_tools: policy.permissions.tool_restrictions.clone(),
+        approval_mode: Some(policy.permissions.harness_permission_mode.clone()),
+        no_pty: policy.write_restrictions.read_only,
     };
 
     let mut client = OmpRpcClient::spawn(&launch, Duration::from_secs(30)).await?;
@@ -787,6 +813,17 @@ pub async fn cmd_resume(
             restored_session_dir.as_deref(),
             provider.as_deref(),
             model_id.as_deref(),
+        )
+        .await
+    {
+        let _ = client.shutdown().await;
+        return Err(e.into());
+    }
+
+    if let Err(e) = client
+        .verify_tool_policy(
+            policy.write_restrictions.read_only,
+            policy.permissions.tool_restrictions.as_deref(),
         )
         .await
     {
@@ -944,5 +981,71 @@ fn split_model_selector(sel: Option<&str>) -> (Option<String>, Option<String>) {
         (Some(p.to_string()), Some(m.to_string()))
     } else {
         (None, Some(s.to_string()))
+    }
+}
+
+fn unify_timeout_flags(
+    timeout: Option<u64>,
+    max_time: Option<&str>,
+) -> anyhow::Result<Option<u64>> {
+    if timeout == Some(0) {
+        return Err(AgentOsError::Validation("timeout must be >= 1 second".into()).into());
+    }
+    let parsed_max = max_time.map(parse_duration_secs).transpose()?;
+    match (timeout, parsed_max) {
+        (Some(t), Some(m)) if t != m => Err(AgentOsError::Validation(format!(
+            "conflicting --timeout ({t}s) and --max-time ({m}s); specify one or matching values"
+        ))
+        .into()),
+        (Some(t), _) => Ok(Some(t)),
+        (None, Some(m)) => Ok(Some(m)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolves the OMP minimal config overlay, preferring the synced managed file in
+/// `agentos_home` and falling back to the repository copy.
+pub fn resolve_omp_minimal_config(paths: &AgentOsPaths) -> Option<PathBuf> {
+    let synced = paths.agentos_home.join("adapters/omp/minimal-config.yml");
+    if synced.is_file() {
+        return Some(synced);
+    }
+    let repo_copy = paths.repo_root.join("adapters/omp/minimal-config.yml");
+    if repo_copy.is_file() {
+        return Some(repo_copy);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_omp_minimal_config_prefers_synced_home_copy() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(repo.join("adapters/omp")).unwrap();
+        std::fs::write(repo.join("adapters/omp/minimal-config.yml"), "repo").unwrap();
+
+        let paths = AgentOsPaths {
+            repo_root: repo.clone(),
+            agentos_home: home.clone(),
+            target_home: target,
+        };
+        assert_eq!(
+            resolve_omp_minimal_config(&paths),
+            Some(repo.join("adapters/omp/minimal-config.yml"))
+        );
+
+        std::fs::create_dir_all(home.join("adapters/omp")).unwrap();
+        std::fs::write(home.join("adapters/omp/minimal-config.yml"), "synced").unwrap();
+        assert_eq!(
+            resolve_omp_minimal_config(&paths),
+            Some(home.join("adapters/omp/minimal-config.yml"))
+        );
     }
 }

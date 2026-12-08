@@ -13,15 +13,117 @@ fn repo_root() -> PathBuf {
 }
 
 #[allow(deprecated)]
-fn agentos_cmd(home: &TempDir, target_home: &TempDir) -> Command {
+fn agentos_cmd_with_repo(repo: &std::path::Path, home: &TempDir, target_home: &TempDir) -> Command {
     let mut cmd = Command::cargo_bin("agentos").unwrap();
     cmd.arg("--repo")
-        .arg(repo_root())
+        .arg(repo)
         .arg("--home")
         .arg(home.path())
         .arg("--target-home")
         .arg(target_home.path());
     cmd
+}
+
+#[allow(deprecated)]
+fn agentos_cmd(home: &TempDir, target_home: &TempDir) -> Command {
+    agentos_cmd_with_repo(&repo_root(), home, target_home)
+}
+
+fn setup_verified_test_repo() -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::create_dir_all(root.join("profiles/execution")).unwrap();
+    std::fs::create_dir_all(root.join("bots")).unwrap();
+    std::fs::write(
+        root.join("config/defaults.toml"),
+        include_str!("../../../config/defaults.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("config/budgets.toml"),
+        include_str!("../../../config/budgets.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("config/providers.toml"),
+        include_str!("../../../config/providers.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("config/routing.toml"),
+        include_str!("../../../config/routing.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("profiles/execution/economy.toml"),
+        include_str!("../../../profiles/execution/economy.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("profiles/execution/balanced.toml"),
+        include_str!("../../../profiles/execution/balanced.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("config/models.toml"),
+        r#"[tiers.fast]
+description = "fast"
+default_thinking = "low"
+max_context_hint = 128000
+
+[tiers.standard]
+description = "standard"
+default_thinking = "medium"
+max_context_hint = 256000
+
+[tiers.advanced]
+description = "advanced"
+default_thinking = "high"
+max_context_hint = 256000
+
+[[models]]
+id = "openai-codex/gpt-5.3-codex"
+provider = "openai-codex"
+harness = "omp"
+access_method = "subscription_oauth"
+tier = "fast"
+capabilities = ["rpc", "streaming", "sessions", "json-stream"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "verified"
+verification_evidence = "test-fixture"
+known_availability = "available"
+
+[[models]]
+id = "gpt-5.3-codex"
+provider = "openai-codex"
+harness = "codex"
+access_method = "subscription_oauth"
+tier = "advanced"
+capabilities = ["exec-json", "json-stream", "review", "worktrees"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "verified"
+verification_evidence = "test-fixture"
+known_availability = "available"
+
+[[models]]
+id = "commandcode-default"
+provider = "command-code"
+harness = "commandcode"
+access_method = "subscription_cli"
+tier = "standard"
+capabilities = ["headless-print", "json-stream", "max-turns", "worktrees"]
+supported_reasoning_levels = ["low", "medium", "high"]
+financial_restriction = "included_in_subscription"
+auth_status = "verified"
+verification_evidence = "test-fixture"
+known_availability = "available"
+"#,
+    )
+    .unwrap();
+    tmp
 }
 
 #[test]
@@ -33,7 +135,7 @@ fn cli_help_version_and_catalog_commands() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("0.1.2"));
+        .stdout(predicate::str::contains("0.1.3"));
 
     agentos_cmd(&home, &target)
         .args(["skills", "validate", "--json"])
@@ -143,6 +245,7 @@ fn cli_resume_distinguishes_completed_reopen_vs_interrupted_recovery() {
     let home = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
     let bin_dir = TempDir::new().unwrap();
+    let test_repo = setup_verified_test_repo();
 
     // Seed two sessions in SQLite: one completed, one interrupted with a failure checkpoint.
     let store = StateStore::open(&home.path().join("state.db")).unwrap();
@@ -205,7 +308,7 @@ fn cli_resume_distinguishes_completed_reopen_vs_interrupted_recovery() {
     let mock_omp = create_mock_omp_script(&bin_dir);
 
     // 1. Reopening a completed session MUST report recovery_mode == "reopen_completed"
-    let out_completed = agentos_cmd(&home, &target)
+    let out_completed = agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .env("AGENTOS_OMP_BIN", &mock_omp)
         .args(["resume", "sess-completed", "--json"])
         .assert()
@@ -219,7 +322,7 @@ fn cli_resume_distinguishes_completed_reopen_vs_interrupted_recovery() {
     assert_eq!(v_comp["last_checkpoint"]["label"], "turn-complete");
 
     // 2. Recovering an interrupted session MUST report recovery_mode == "recover_interrupted"
-    let out_interrupted = agentos_cmd(&home, &target)
+    let out_interrupted = agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .env("AGENTOS_OMP_BIN", &mock_omp)
         .args(["resume", "sess-interrupted", "--json"])
         .assert()
@@ -239,20 +342,23 @@ fn controlled_worker_flow_commandcode_and_codex_persist_session_and_handoff() {
     let home = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
     let bin_dir = TempDir::new().unwrap();
+    let test_repo = setup_verified_test_repo();
 
     // Test both Command Code and Codex through the 7-step controlled worker workflow:
     // 1) temp workspace -> 2) authorized worker -> 3) worker writes verifiable file ->
     // 4) verification check -> 5) result recorded -> 6) session persisted -> 7) handoff generated.
-    for (runtime, env_key, expected_sid, marker_file) in [
+    for (runtime, env_key, model_id, expected_sid, marker_file) in [
         (
             "commandcode",
             "AGENTOS_COMMANDCODE_BIN",
+            "commandcode-default",
             "cc-worker-sess-101",
             "worker_cc.txt",
         ),
         (
             "codex",
             "AGENTOS_CODEX_BIN",
+            "gpt-5.3-codex",
             "th_codex_worker_202",
             "worker_codex.txt",
         ),
@@ -267,12 +373,14 @@ fn controlled_worker_flow_commandcode_and_codex_persist_session_and_handoff() {
             marker_file,
         );
 
-        let out = agentos_cmd(&home, &target)
+        let out = agentos_cmd_with_repo(test_repo.path(), &home, &target)
             .env(env_key, &mock_worker)
             .args([
                 "run",
                 "--runtime",
                 runtime,
+                "--model",
+                model_id,
                 "--cwd",
                 &work_repo.path().to_string_lossy(),
                 "--max-turns",
@@ -332,8 +440,12 @@ fn run_dry_run_displays_effective_policy_and_blocks_cli_relaxation() {
     let home = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
     let work = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let test_repo = setup_verified_test_repo();
+    let mock_omp = create_mock_omp_script(&bin_dir);
 
-    let out = agentos_cmd(&home, &target)
+    let out = agentos_cmd_with_repo(test_repo.path(), &home, &target)
+        .env("AGENTOS_OMP_BIN", &mock_omp)
         .args([
             "run",
             "--runtime",
@@ -360,7 +472,8 @@ fn run_dry_run_displays_effective_policy_and_blocks_cli_relaxation() {
     assert!(v["policy"]["provenance"]["max_time_secs"].is_string());
 
     // Attempting to relax timeout above economy's 300s cap MUST fail with exit code 2
-    agentos_cmd(&home, &target)
+    agentos_cmd_with_repo(test_repo.path(), &home, &target)
+        .env("AGENTOS_OMP_BIN", &mock_omp)
         .args([
             "run",
             "--runtime",
@@ -387,6 +500,7 @@ fn resume_restores_directory_requires_confirm_and_blocks_non_omp() {
     let bin_dir = TempDir::new().unwrap();
     let orig_dir = TempDir::new().unwrap();
     let other_dir = TempDir::new().unwrap();
+    let test_repo = setup_verified_test_repo();
     let mock_omp = create_mock_omp_script(&bin_dir);
 
     let store = StateStore::open(&home.path().join("state.db")).unwrap();
@@ -395,7 +509,7 @@ fn resume_restores_directory_requires_confirm_and_blocks_non_omp() {
             "sess-omp-dir",
             "omp",
             &orig_dir.path().to_string_lossy(),
-            None,
+            Some("openai-codex/gpt-5.3-codex"),
             Some("balanced"),
             "completed",
             None,
@@ -406,7 +520,7 @@ fn resume_restores_directory_requires_confirm_and_blocks_non_omp() {
             "sess-codex-1",
             "codex",
             &orig_dir.path().to_string_lossy(),
-            None,
+            Some("gpt-5.3-codex"),
             Some("balanced"),
             "completed",
             None,
@@ -415,7 +529,7 @@ fn resume_restores_directory_requires_confirm_and_blocks_non_omp() {
     drop(store);
 
     // 1. Resuming from another directory without --cwd restores original directory
-    let out = agentos_cmd(&home, &target)
+    let out = agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .current_dir(other_dir.path())
         .env("AGENTOS_OMP_BIN", &mock_omp)
         .args(["resume", "sess-omp-dir", "--json"])
@@ -433,7 +547,7 @@ fn resume_restores_directory_requires_confirm_and_blocks_non_omp() {
     );
 
     // 2. Overriding --cwd to a different dir without --confirm-cwd MUST fail
-    agentos_cmd(&home, &target)
+    agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .env("AGENTOS_OMP_BIN", &mock_omp)
         .args([
             "resume",
@@ -445,7 +559,7 @@ fn resume_restores_directory_requires_confirm_and_blocks_non_omp() {
         .code(2);
 
     // 3. Overriding --cwd WITH --confirm-cwd succeeds
-    agentos_cmd(&home, &target)
+    agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .env("AGENTOS_OMP_BIN", &mock_omp)
         .args([
             "resume",
@@ -459,7 +573,7 @@ fn resume_restores_directory_requires_confirm_and_blocks_non_omp() {
         .success();
 
     // 4. Resuming a non-OMP session (codex) MUST fail with unsupported error (never spawn OMP)
-    agentos_cmd(&home, &target)
+    agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .env("AGENTOS_OMP_BIN", &mock_omp)
         .args(["resume", "sess-codex-1"])
         .assert()
@@ -475,18 +589,21 @@ fn run_failure_modes_finalize_session_and_run_state() {
     let target = TempDir::new().unwrap();
     let bin_dir = TempDir::new().unwrap();
     let work = TempDir::new().unwrap();
+    let test_repo = setup_verified_test_repo();
 
     // 1. Pre-handshake exit (mock exits immediately without emitting `ready`)
     let crash_js = bin_dir.path().join("crash_omp.mjs");
     std::fs::write(&crash_js, "process.exit(1);\n").unwrap();
     let crash_omp = wrap_node_script(&bin_dir, "crash-omp", &crash_js);
 
-    agentos_cmd(&home, &target)
+    agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .env("AGENTOS_OMP_BIN", &crash_omp)
         .args([
             "run",
             "--runtime",
             "omp",
+            "--model",
+            "openai-codex/gpt-5.3-codex",
             "--cwd",
             &work.path().to_string_lossy(),
             "--session-id",
@@ -505,12 +622,14 @@ fn run_failure_modes_finalize_session_and_run_state() {
     .unwrap();
     let auth_cc = wrap_node_script(&bin_dir, "auth-cc", &auth_js);
 
-    agentos_cmd(&home, &target)
+    agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .env("AGENTOS_COMMANDCODE_BIN", &auth_cc)
         .args([
             "run",
             "--runtime",
             "commandcode",
+            "--model",
+            "commandcode-default",
             "--cwd",
             &work.path().to_string_lossy(),
             "--session-id",
@@ -525,12 +644,14 @@ fn run_failure_modes_finalize_session_and_run_state() {
     std::fs::write(&slow_js, "setTimeout(() => {}, 10000);\n").unwrap();
     let slow_codex = wrap_node_script(&bin_dir, "slow-codex", &slow_js);
 
-    agentos_cmd(&home, &target)
+    agentos_cmd_with_repo(test_repo.path(), &home, &target)
         .env("AGENTOS_CODEX_BIN", &slow_codex)
         .args([
             "run",
             "--runtime",
             "codex",
+            "--model",
+            "gpt-5.3-codex",
             "--cwd",
             &work.path().to_string_lossy(),
             "--timeout",
@@ -565,6 +686,23 @@ fn create_mock_omp_script(dir: &TempDir) -> PathBuf {
     std::fs::write(
         &script_js,
         r#"import readline from 'node:readline';
+const argv = process.argv.slice(2);
+if (argv[0] === 'usage' && argv[1] === 'accounts') {
+  console.log('openai-codex');
+  process.exit(0);
+}
+if (argv[0] === 'models') {
+  console.log(JSON.stringify({
+    models: [{
+      provider: 'openai-codex',
+      id: 'gpt-5.3-codex',
+      selector: 'openai-codex/gpt-5.3-codex',
+      name: 'GPT-5.3 Codex',
+      contextWindow: 256000
+    }]
+  }));
+  process.exit(0);
+}
 console.log(JSON.stringify({ type: 'ready', protocolVersion: 1, supportedProtocolVersions: [1], maxFrameBytes: 1048576, maxReassembledFrameBytes: 67108864 }));
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
@@ -573,7 +711,7 @@ rl.on('line', (line) => {
   if (req.type === 'open_session') {
     console.log(JSON.stringify({ id: req.id, type: 'response', command: 'open_session', success: true, data: { sessionId: req.sessionId } }));
   } else if (req.type === 'get_state') {
-    console.log(JSON.stringify({ id: req.id, type: 'response', command: 'get_state', success: true, data: { isStreaming: false } }));
+    console.log(JSON.stringify({ id: req.id, type: 'response', command: 'get_state', success: true, data: { isStreaming: false, dumpTools: [{ name: 'read' }, { name: 'grep' }, { name: 'glob' }] } }));
   } else {
     console.log(JSON.stringify({ id: req.id, type: 'response', command: req.type, success: true }));
   }
@@ -597,6 +735,11 @@ fn create_mock_worker_script(
     let code = if runtime == "commandcode" {
         format!(
             r#"import fs from 'node:fs';
+const argv = process.argv.slice(2);
+if (argv[0] === 'status') {{
+  console.log('authenticated');
+  process.exit(0);
+}}
 fs.writeFileSync({target_json}, 'verified_change=ok\n');
 console.log(JSON.stringify({{ type: 'system', session_id: '{session_id}' }}));
 console.log(JSON.stringify({{ type: 'result', session_id: '{session_id}', result: 'Applied marker change and verified.' }}));
@@ -605,6 +748,11 @@ console.log(JSON.stringify({{ type: 'result', session_id: '{session_id}', result
     } else {
         format!(
             r#"import fs from 'node:fs';
+const argv = process.argv.slice(2);
+if (argv[0] === 'login' && argv[1] === 'status') {{
+  console.error('logged in');
+  process.exit(0);
+}}
 fs.writeFileSync({target_json}, 'verified_change=ok\n');
 console.log(JSON.stringify({{ type: 'thread.started', thread_id: '{session_id}' }}));
 console.log(JSON.stringify({{ type: 'item.completed', item: {{ id: 'm1', type: 'agent_message', text: 'Applied marker change and verified.' }} }}));
@@ -621,7 +769,7 @@ fn wrap_node_script(dir: &TempDir, name: &str, script_js: &std::path::Path) -> P
         let p = dir.path().join(format!("{name}.cmd"));
         std::fs::write(
             &p,
-            format!("@echo off\r\nnode \"{}\"\r\n", script_js.display()),
+            format!("@echo off\r\nnode \"{}\" %*\r\n", script_js.display()),
         )
         .unwrap();
         p
@@ -632,7 +780,7 @@ fn wrap_node_script(dir: &TempDir, name: &str, script_js: &std::path::Path) -> P
         let p = dir.path().join(format!("{name}.sh"));
         std::fs::write(
             &p,
-            format!("#!/bin/sh\nexec node \"{}\"\n", script_js.display()),
+            format!("#!/bin/sh\nexec node \"{}\" \"$@\"\n", script_js.display()),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&p).unwrap().permissions();

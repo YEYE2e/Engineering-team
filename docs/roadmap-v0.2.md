@@ -41,7 +41,7 @@ Do **not** rewrite OMP in Rust just for the sake of Rust. Keep **Strategy A + Li
    - Route each role deterministically via `resolve_route_detailed`: e.g., `worker` -> `commandcode` (`Command Code Go`), `reviewer` -> `codex` (`ChatGPT Plus`), fallback/deep sessions -> `omp --minimal`.
    - Enforce per-task caps (`--max-turns`, `--timeout`, `paid_overage = false`) and generate structured handoffs (`templates/handoff/handoff.md.tmpl`).
 2. **Real Live Verification & macOS CI**:
-   - Run GitHub Actions CI matrix on `macos-14` and verify `bootstrap/install.sh` + Unix `0o111` + symlink tests on real Apple Silicon hardware.
+   - Run GitHub Actions CI matrix on `macos-15` and verify `bootstrap/install.sh` + Unix `0o111` + symlink tests on real Apple Silicon hardware.
    - Add an opt-in, explicitly authorized `agentos verify-worker --live --max-turns 3 --timeout 60` smoke test command.
 
 ### Phase v0.2.1 — Token & Context Efficiency (Addressing OMP's 10.4K Initial Token Overhead)

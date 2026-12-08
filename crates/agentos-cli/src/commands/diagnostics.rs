@@ -17,7 +17,8 @@ use agentos_core::routing::{
 use agentos_core::skills::{discover_repo_skills, validate_repo_skills};
 use agentos_core::state::StateStore;
 use agentos_core::sync::{
-    apply_sync, plan_sync, recover_interrupted_sync, rollback_sync_with_options, SyncActionKind,
+    apply_sync, plan_sync, recover_interrupted_sync_with_options, rollback_sync_with_options,
+    SyncActionKind,
 };
 use agentos_core::tools::{
     check_exclusions, load_tool_manifests, load_tools_lock, verify_tool, ToolStatus,
@@ -25,7 +26,8 @@ use agentos_core::tools::{
 use agentos_runtime::{codex, commandcode, omp};
 use serde::Serialize;
 use serde_json::json;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 pub fn cmd_install(paths: &AgentOsPaths, json_out: bool) -> anyhow::Result<u8> {
     std::fs::create_dir_all(&paths.agentos_home)?;
@@ -368,7 +370,7 @@ pub fn cmd_sync(
 ) -> anyhow::Result<u8> {
     let store = StateStore::open(&paths.state_db_path())?;
     if args.recover {
-        let rec = recover_interrupted_sync(paths, &store, None)?;
+        let rec = recover_interrupted_sync_with_options(paths, &store, None, args.force)?;
         if json_out {
             println!("{}", serde_json::to_string_pretty(&rec)?);
         } else {
@@ -742,24 +744,21 @@ pub async fn cmd_providers(
     }
 }
 
-pub async fn cmd_route(
-    paths: &AgentOsPaths,
-    args: &RouteArgs,
-    json_out: bool,
-) -> anyhow::Result<u8> {
-    let rules = load_routing_rules(&paths.repo_root)?;
-    let tiers = load_model_tiers(&paths.repo_root)?;
-    let budgets = load_budgets(&paths.repo_root)?;
-    let mut registry = load_model_registry(&paths.repo_root)?;
-    let resolved_cfg = resolve_config(
-        &paths.repo_root,
-        Some(&paths.user_config_path()),
-        None,
-        None,
-        Some(&args.profile),
-        None,
-        None,
-    )?;
+pub struct ProbedRoutingContext {
+    pub rules: BTreeMap<String, agentos_core::routing::RoleRouteRule>,
+    pub tiers: BTreeMap<String, agentos_core::routing::TierSpec>,
+    pub budgets: BTreeMap<String, agentos_core::routing::BudgetSpec>,
+    pub registry: Vec<agentos_core::routing::ModelRegistryEntry>,
+    pub candidates: Vec<HarnessCandidate>,
+}
+
+/// Probes local CLI availability and non-paid authentication/model evidence without making
+/// any paid API calls or inferring catalog-wide model access from a session login.
+pub async fn probe_routing_context(repo_root: &Path) -> anyhow::Result<ProbedRoutingContext> {
+    let rules = load_routing_rules(repo_root)?;
+    let tiers = load_model_tiers(repo_root)?;
+    let budgets = load_budgets(repo_root)?;
+    let mut registry = load_model_registry(repo_root)?;
 
     let omp_bin = omp::find_omp_binary().is_some();
     let omp_live_models = if omp_bin {
@@ -887,6 +886,31 @@ pub async fn cmd_route(
         },
     ];
 
+    Ok(ProbedRoutingContext {
+        rules,
+        tiers,
+        budgets,
+        registry,
+        candidates,
+    })
+}
+
+pub async fn cmd_route(
+    paths: &AgentOsPaths,
+    args: &RouteArgs,
+    json_out: bool,
+) -> anyhow::Result<u8> {
+    let ctx = probe_routing_context(&paths.repo_root).await?;
+    let resolved_cfg = resolve_config(
+        &paths.repo_root,
+        Some(&paths.user_config_path()),
+        None,
+        None,
+        Some(&args.profile),
+        None,
+        None,
+    )?;
+
     let req = RouteRequest {
         role: args.role.clone(),
         execution_profile: args.profile.clone(),
@@ -895,8 +919,14 @@ pub async fn cmd_route(
         allow_paid_overage: resolved_cfg.effective.security.paid_overage,
     };
 
-    let decision =
-        resolve_route_with_models(&rules, &tiers, &budgets, &req, &candidates, &registry)?;
+    let decision = resolve_route_with_models(
+        &ctx.rules,
+        &ctx.tiers,
+        &ctx.budgets,
+        &req,
+        &ctx.candidates,
+        &ctx.registry,
+    )?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&decision)?);
     } else {

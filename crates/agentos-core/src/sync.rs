@@ -10,8 +10,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,6 +90,19 @@ pub enum JournalEntryState {
     WriteStarted,
     Written,
     StateUpdated,
+    Reverted,
+}
+
+impl JournalEntryState {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Pending => 0,
+            Self::WriteStarted => 1,
+            Self::Written => 2,
+            Self::StateUpdated => 3,
+            Self::Reverted => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,43 +132,111 @@ pub struct SyncRecoveryResult {
     pub backup_dir_cleaned: bool,
 }
 
-/// Exclusive filesystem lock preventing concurrent `sync` or `rollback` mutations on the same AgentOS home.
+/// Exclusive OS-level filesystem lock preventing concurrent `sync` or `rollback` mutations
+/// across processes, including different `AGENTOS_HOME` instances targeting the same `target_home`.
+///
+/// Uses `std::fs::File::try_lock()` (`LockFileEx` on Windows, `flock` on Unix/macOS) so the OS
+/// kernel automatically releases the lock if the owning process terminates abruptly without running
+/// destructors. Lock files are intentionally not unlinked on `Drop` to avoid inode race conditions.
+#[derive(Debug)]
 pub struct SyncLock {
-    lock_path: PathBuf,
+    locks: Vec<(PathBuf, File)>,
 }
 
 impl SyncLock {
+    /// Acquires an exclusive OS lock on `<agentos_home>/sync.lock`.
     pub fn acquire(agentos_home: &Path) -> Result<Self> {
-        std::fs::create_dir_all(agentos_home)?;
         let lock_path = agentos_home.join("sync.lock");
-        let mut file = match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(AgentOsError::SyncConflict(format!(
-                    "another sync or rollback operation is already in progress (lock held at {})",
-                    lock_path.display()
-                )));
-            }
-            Err(e) => return Err(AgentOsError::Io(e)),
-        };
-        let meta = format!(
-            "pid={}\nstarted_at={}\n",
-            std::process::id(),
-            Utc::now().to_rfc3339()
-        );
-        file.write_all(meta.as_bytes())?;
-        file.sync_all()?;
-        Ok(Self { lock_path })
+        let entry = acquire_lock_file(&lock_path, agentos_home, None)?;
+        Ok(Self { locks: vec![entry] })
     }
+
+    /// Acquires exclusive OS locks on both `<agentos_home>/sync.lock` and
+    /// `<target_home>/.agentos-sync.lock` in deterministic sorted order to prevent AB-BA deadlocks
+    /// and block concurrent mutations from different `AGENTOS_HOME` directories to the same target.
+    pub fn acquire_for_paths(paths: &AgentOsPaths) -> Result<Self> {
+        let mut lock_paths = vec![
+            paths.agentos_home.join("sync.lock"),
+            paths.target_home.join(".agentos-sync.lock"),
+        ];
+        lock_paths.sort();
+        lock_paths.dedup();
+
+        let mut locks = Vec::with_capacity(lock_paths.len());
+        for lp in lock_paths {
+            locks.push(acquire_lock_file(
+                &lp,
+                &paths.agentos_home,
+                Some(&paths.target_home),
+            )?);
+        }
+        Ok(Self { locks })
+    }
+}
+
+fn acquire_lock_file(
+    lock_path: &Path,
+    agentos_home: &Path,
+    target_home: Option<&Path>,
+) -> Result<(PathBuf, File)> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    ensure_not_symlink(lock_path)?;
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let mut holder_meta = String::new();
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.read_to_string(&mut holder_meta);
+            let compact = holder_meta
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let hint = if compact.is_empty() {
+                String::new()
+            } else {
+                format!("; {compact}")
+            };
+            return Err(AgentOsError::SyncConflict(format!(
+                "another sync or rollback operation is already in progress (OS lock held at {}{hint})",
+                lock_path.display()
+            )));
+        }
+        Err(TryLockError::Error(e)) => return Err(AgentOsError::Io(e)),
+    }
+
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    let target_line = target_home
+        .map(|p| format!("target_home={}\n", p.display()))
+        .unwrap_or_default();
+    let meta = format!(
+        "pid={}\nstarted_at={}\nagentos_home={}\n{target_line}",
+        std::process::id(),
+        Utc::now().to_rfc3339(),
+        agentos_home.display(),
+    );
+    file.write_all(meta.as_bytes())?;
+    file.sync_all()?;
+    Ok((lock_path.to_path_buf(), file))
 }
 
 impl Drop for SyncLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_path);
+        for (_, file) in &self.locks {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -388,21 +469,29 @@ pub(crate) fn evaluate_target_bytes(
     })
 }
 
-/// Lists any interrupted or unrecovered sync transactions from SQLite and on-disk journals.
+/// Transaction Source-of-Truth & Reconciliation:
+/// - SQLite (`sync_backups` + `sync_transactions`) and on-disk `<backup_dir>/journal.json` are
+///   reconciled explicitly. Absolute cross-store atomicity is NOT claimed; instead:
+///   1. Commit persists `sync_backups` manifest, then SQLite `Committed`, then disk `Committed`.
+///      Once `sync_backups` or SQLite `Committed` is durable, the transaction is treated as
+///      `Committed` (never recovered as incomplete) even if a crash prevented updating disk `journal.json`.
+///   2. Rollback/recovery reverts entries in reverse order (persisting `JournalEntryState::Reverted`
+///      to disk after each entry), persists `RolledBack` to SQLite + deletes `sync_backups`, persists
+///      `RolledBack` to disk, and only then removes `backup_dir`.
+///   3. Corrupt journals in SQLite or on disk return an explicit `Validation` error instead of being ignored.
 pub fn list_interrupted_syncs(
     paths: &AgentOsPaths,
     store: &StateStore,
 ) -> Result<Vec<SyncJournal>> {
-    let mut by_id: BTreeMap<String, SyncJournal> = BTreeMap::new();
-
-    for row in store.list_incomplete_sync_transactions()? {
-        if let Ok(j) = serde_json::from_str::<SyncJournal>(&row.journal_json) {
-            if j.status.is_incomplete() {
-                by_id.insert(j.tx_id.clone(), j);
-            }
-        }
+    let mut db_by_id: BTreeMap<String, SyncJournal> = BTreeMap::new();
+    for row in store.list_all_sync_transactions()? {
+        let j: SyncJournal = serde_json::from_str(&row.journal_json).map_err(|e| {
+            AgentOsError::Validation(format!("corrupt SQLite sync journal '{}': {e}", row.id))
+        })?;
+        db_by_id.insert(j.tx_id.clone(), j);
     }
 
+    let mut disk_by_id: BTreeMap<String, SyncJournal> = BTreeMap::new();
     let backups_dir = paths.backups_dir();
     if backups_dir.is_dir() {
         for entry in std::fs::read_dir(&backups_dir)? {
@@ -413,17 +502,72 @@ pub fn list_interrupted_syncs(
             let jpath = entry.path().join("journal.json");
             if jpath.is_file() {
                 let raw = std::fs::read_to_string(&jpath)?;
-                if let Ok(j) = serde_json::from_str::<SyncJournal>(&raw) {
-                    if j.status.is_incomplete() {
-                        // Disk journal is updated on every entry transition, so prefer it.
-                        by_id.insert(j.tx_id.clone(), j);
-                    }
-                }
+                let j: SyncJournal = serde_json::from_str(&raw).map_err(|e| {
+                    AgentOsError::Validation(format!(
+                        "corrupt disk sync journal at {}: {e}",
+                        jpath.display()
+                    ))
+                })?;
+                disk_by_id.insert(j.tx_id.clone(), j);
             }
         }
     }
 
-    Ok(by_id.into_values().collect())
+    let mut all_ids: BTreeMap<String, ()> = BTreeMap::new();
+    for id in db_by_id.keys().chain(disk_by_id.keys()) {
+        all_ids.insert(id.clone(), ());
+    }
+
+    let mut incomplete = Vec::new();
+    for tx_id in all_ids.keys() {
+        let db_j = db_by_id.get(tx_id);
+        let disk_j = disk_by_id.get(tx_id);
+        let has_manifest = store.get_backup_manifest(Some(tx_id))?.is_some();
+
+        let is_rolled_back = db_j.is_some_and(|j| j.status == SyncTxStatus::RolledBack)
+            || disk_j.is_some_and(|j| j.status == SyncTxStatus::RolledBack);
+        if is_rolled_back {
+            continue;
+        }
+
+        let is_committed = db_j.is_some_and(|j| j.status == SyncTxStatus::Committed)
+            || disk_j.is_some_and(|j| j.status == SyncTxStatus::Committed)
+            || has_manifest;
+        if is_committed {
+            continue;
+        }
+
+        let merged = match (db_j, disk_j) {
+            (Some(db), Some(disk)) => merge_incomplete_journals(db, disk),
+            (Some(db), None) => db.clone(),
+            (None, Some(disk)) => disk.clone(),
+            (None, None) => continue,
+        };
+        if merged.status.is_incomplete() {
+            incomplete.push(merged);
+        }
+    }
+
+    Ok(incomplete)
+}
+
+fn merge_incomplete_journals(db: &SyncJournal, disk: &SyncJournal) -> SyncJournal {
+    let mut merged = disk.clone();
+    merged.status = match (db.status, disk.status) {
+        (SyncTxStatus::RecoveryRequired, _) | (_, SyncTxStatus::RecoveryRequired) => {
+            SyncTxStatus::RecoveryRequired
+        }
+        (SyncTxStatus::Applying, _) | (_, SyncTxStatus::Applying) => SyncTxStatus::Applying,
+        _ => disk.status,
+    };
+    if db.entries.len() == merged.entries.len() {
+        for (m, d) in merged.entries.iter_mut().zip(db.entries.iter()) {
+            if d.state.rank() > m.state.rank() {
+                m.state = d.state;
+            }
+        }
+    }
+    merged
 }
 
 /// Recovers an interrupted sync transaction (or the most recent one if `tx_id` is None).
@@ -432,7 +576,18 @@ pub fn recover_interrupted_sync(
     store: &StateStore,
     tx_id: Option<&str>,
 ) -> Result<SyncRecoveryResult> {
-    let _lock = SyncLock::acquire(&paths.agentos_home)?;
+    recover_interrupted_sync_with_options(paths, store, tx_id, false)
+}
+
+/// Recovers an interrupted sync transaction with optional `force` to overwrite/remove
+/// targets that were modified externally after the interrupted sync.
+pub fn recover_interrupted_sync_with_options(
+    paths: &AgentOsPaths,
+    store: &StateStore,
+    tx_id: Option<&str>,
+    force: bool,
+) -> Result<SyncRecoveryResult> {
+    let _lock = SyncLock::acquire_for_paths(paths)?;
     let incomplete = list_interrupted_syncs(paths, store)?;
     let mut journal = match tx_id {
         Some(id) => incomplete
@@ -458,7 +613,9 @@ pub fn recover_interrupted_sync(
         Ok(())
     };
 
-    if let Err(err) = revert_journal_entries(paths, store, &journal, Some(&mut revert_hook)) {
+    if let Err(err) =
+        revert_journal_entries(paths, store, &mut journal, force, Some(&mut revert_hook))
+    {
         journal.status = SyncTxStatus::RecoveryRequired;
         let _ = persist_journal(&journal, store);
         return Err(AgentOsError::Runtime(format!(
@@ -469,8 +626,9 @@ pub fn recover_interrupted_sync(
     }
 
     journal.status = SyncTxStatus::RolledBack;
-    persist_journal(&journal, store)?;
-    let _ = store.delete_backup_record(&journal.tx_id);
+    persist_journal_sqlite(&journal, store)?;
+    store.delete_backup_record(&journal.tx_id)?;
+    persist_journal_disk(&journal)?;
 
     let backup_dir_cleaned = if journal.backup_dir.exists() {
         std::fs::remove_dir_all(&journal.backup_dir).is_ok()
@@ -509,6 +667,7 @@ struct SyncFaultHooks<'a> {
     after_write_before_db: Option<PathHook<'a>>,
     after_db_update: Option<PathHook<'a>>,
     before_manifest_save: Option<ManifestHook<'a>>,
+    before_disk_commit: Option<ManifestHook<'a>>,
     on_rollback_entry: Option<JournalEntryHook<'a>>,
     simulate_crash_after_write_idx: Option<usize>,
 }
@@ -520,7 +679,7 @@ fn apply_sync_internal(
     force: bool,
     mut hooks: SyncFaultHooks<'_>,
 ) -> Result<SyncApplyResult> {
-    let _lock = SyncLock::acquire(&paths.agentos_home)?;
+    let _lock = SyncLock::acquire_for_paths(paths)?;
 
     let interrupted = list_interrupted_syncs(paths, store)?;
     if let Some(first) = interrupted.first() {
@@ -694,10 +853,17 @@ fn apply_sync_internal(
                 return Err(err);
             }
 
-            match revert_journal_entries(paths, store, &journal, hooks.on_rollback_entry.take()) {
+            match revert_journal_entries(
+                paths,
+                store,
+                &mut journal,
+                force,
+                hooks.on_rollback_entry.take(),
+            ) {
                 Ok(()) => {
                     journal.status = SyncTxStatus::RolledBack;
-                    let _ = persist_journal(&journal, store);
+                    let _ = persist_journal_sqlite(&journal, store);
+                    let _ = persist_journal_disk(&journal);
                     let _ = std::fs::remove_dir_all(&backup_dir);
                     return Err(AgentOsError::Runtime(format!(
                         "sync failed at item #{idx} ({}); partial changes were automatically rolled back: {err}",
@@ -743,10 +909,17 @@ fn apply_sync_internal(
     })();
 
     if let Err(err) = commit_res {
-        match revert_journal_entries(paths, store, &journal, hooks.on_rollback_entry.take()) {
+        match revert_journal_entries(
+            paths,
+            store,
+            &mut journal,
+            force,
+            hooks.on_rollback_entry.take(),
+        ) {
             Ok(()) => {
                 journal.status = SyncTxStatus::RolledBack;
-                let _ = persist_journal(&journal, store);
+                let _ = persist_journal_sqlite(&journal, store);
+                let _ = persist_journal_disk(&journal);
                 let _ = std::fs::remove_dir_all(&backup_dir);
                 return Err(AgentOsError::Runtime(format!(
                     "failed to commit sync manifest ({err}); changes were automatically rolled back"
@@ -763,7 +936,11 @@ fn apply_sync_internal(
     }
 
     journal.status = SyncTxStatus::Committed;
-    persist_journal(&journal, store)?;
+    persist_journal_sqlite(&journal, store)?;
+    if let Some(ref mut hook) = hooks.before_disk_commit {
+        hook()?;
+    }
+    persist_journal_disk(&journal)?;
 
     let skipped = plan.items.len().saturating_sub(created + updated);
     Ok(SyncApplyResult {
@@ -781,8 +958,7 @@ fn persist_journal_disk(journal: &SyncJournal) -> Result<()> {
     atomic_write(&jpath, &json)
 }
 
-fn persist_journal(journal: &SyncJournal, store: &StateStore) -> Result<()> {
-    persist_journal_disk(journal)?;
+fn persist_journal_sqlite(journal: &SyncJournal, store: &StateStore) -> Result<()> {
     let json_str = serde_json::to_string(journal)
         .map_err(|e| AgentOsError::Validation(format!("failed to serialize sync journal: {e}")))?;
     store.upsert_sync_transaction(
@@ -793,36 +969,59 @@ fn persist_journal(journal: &SyncJournal, store: &StateStore) -> Result<()> {
     )
 }
 
+fn persist_journal(journal: &SyncJournal, store: &StateStore) -> Result<()> {
+    persist_journal_disk(journal)?;
+    persist_journal_sqlite(journal, store)
+}
+
 fn revert_journal_entries(
     paths: &AgentOsPaths,
     store: &StateStore,
-    journal: &SyncJournal,
+    journal: &mut SyncJournal,
+    force: bool,
     mut hook: Option<JournalEntryHook<'_>>,
 ) -> Result<()> {
-    for entry in journal.entries.iter().rev() {
-        if entry.state == JournalEntryState::Pending {
+    for idx in (0..journal.entries.len()).rev() {
+        if matches!(
+            journal.entries[idx].state,
+            JournalEntryState::Pending | JournalEntryState::Reverted
+        ) {
             continue;
         }
         if let Some(ref mut cb) = hook {
-            cb(entry)?;
+            cb(&journal.entries[idx])?;
         }
-        let target = Path::new(&entry.target_path);
+        let target_path = journal.entries[idx].target_path.clone();
+        let source_path = journal.entries[idx].source_path.clone();
+        let backup_path = journal.entries[idx].backup_path.clone();
+        let was_created = journal.entries[idx].was_created;
+        let previous_sha256 = journal.entries[idx].previous_sha256.clone();
+        let new_sha256 = journal.entries[idx].new_sha256.clone();
+
+        let target = Path::new(&target_path);
         ensure_target_in_scope(paths, target)?;
         ensure_target_path_safe(paths, target)?;
 
-        if entry.was_created {
+        if was_created {
             if target.exists() {
+                let current_sha = sha256_hex(&std::fs::read(target)?);
+                if current_sha != new_sha256 && !force {
+                    return Err(AgentOsError::SyncConflict(format!(
+                        "file created by interrupted sync was modified externally: {} (pass --force to discard external edits)",
+                        target.display()
+                    )));
+                }
                 std::fs::remove_file(target)?;
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::remove_dir(parent);
                 }
             }
-            store.remove_sync_state(&entry.target_path)?;
-        } else if let Some(ref bpath) = entry.backup_path {
+            store.remove_sync_state(&target_path)?;
+        } else if let Some(ref bpath) = backup_path {
             let bp = Path::new(bpath);
             ensure_path_within_root(&paths.backups_dir(), bp)?;
             let bytes = std::fs::read(bp)?;
-            if let Some(ref prev_sha) = entry.previous_sha256 {
+            if let Some(ref prev_sha) = previous_sha256 {
                 let actual = sha256_hex(&bytes);
                 if &actual != prev_sha {
                     return Err(AgentOsError::Validation(format!(
@@ -831,13 +1030,40 @@ fn revert_journal_entries(
                     )));
                 }
             }
-            atomic_write(target, &bytes)?;
-            if let Some(ref prev_sha) = entry.previous_sha256 {
-                store.set_sync_state(&entry.target_path, &entry.source_path, prev_sha)?;
+            if target.exists() {
+                let current_sha = sha256_hex(&std::fs::read(target)?);
+                let already_original = previous_sha256.as_deref() == Some(current_sha.as_str());
+                if !already_original {
+                    if current_sha != new_sha256 && !force {
+                        return Err(AgentOsError::SyncConflict(format!(
+                            "file updated by interrupted sync was modified externally: {} (pass --force to overwrite with backup)",
+                            target.display()
+                        )));
+                    }
+                    atomic_write(target, &bytes)?;
+                }
+            } else if force {
+                atomic_write(target, &bytes)?;
             } else {
-                store.remove_sync_state(&entry.target_path)?;
+                return Err(AgentOsError::SyncConflict(format!(
+                    "file updated by interrupted sync was deleted externally: {} (pass --force to restore from backup)",
+                    target.display()
+                )));
             }
+            if let Some(ref prev_sha) = previous_sha256 {
+                store.set_sync_state(&target_path, &source_path, prev_sha)?;
+            } else {
+                store.remove_sync_state(&target_path)?;
+            }
+        } else {
+            return Err(AgentOsError::Validation(format!(
+                "sync journal entry missing backup_path for updated target {}",
+                target_path
+            )));
         }
+
+        journal.entries[idx].state = JournalEntryState::Reverted;
+        persist_journal_disk(journal)?;
     }
     Ok(())
 }
@@ -869,7 +1095,7 @@ fn rollback_sync_internal(
     force: bool,
     on_entry: Option<RollbackEntryHook<'_>>,
 ) -> Result<String> {
-    let _lock = SyncLock::acquire(&paths.agentos_home)?;
+    let _lock = SyncLock::acquire_for_paths(paths)?;
 
     let (id, entries) = store
         .get_backup_manifest(backup_id)?
@@ -882,33 +1108,44 @@ fn rollback_sync_internal(
         ensure_target_path_safe(paths, target)?;
 
         if !force {
-            // Check whether a newer sync transaction has superseded this target.
-            if let Some(db_sha) = store.get_sync_sha(&entry.target_path)? {
-                if db_sha != entry.new_sha256 {
-                    return Err(AgentOsError::SyncConflict(format!(
-                        "target was updated by a newer sync transaction: {} (re-run rollback with --force to override)",
-                        target.display()
-                    )));
-                }
-            }
-            if target.exists() {
+            let already_reverted = if entry.was_created {
+                !target.exists()
+            } else if target.exists() {
                 let current_sha = sha256_hex(&std::fs::read(target)?);
-                if current_sha != entry.new_sha256 {
-                    let kind = if entry.was_created {
-                        "created"
-                    } else {
-                        "updated"
-                    };
+                entry.previous_sha256.as_deref() == Some(current_sha.as_str())
+            } else {
+                false
+            };
+
+            if !already_reverted {
+                // Check whether a newer sync transaction has superseded this target.
+                if let Some(db_sha) = store.get_sync_sha(&entry.target_path)? {
+                    if db_sha != entry.new_sha256 {
+                        return Err(AgentOsError::SyncConflict(format!(
+                            "target was updated by a newer sync transaction: {} (re-run rollback with --force to override)",
+                            target.display()
+                        )));
+                    }
+                }
+                if target.exists() {
+                    let current_sha = sha256_hex(&std::fs::read(target)?);
+                    if current_sha != entry.new_sha256 {
+                        let kind = if entry.was_created {
+                            "created"
+                        } else {
+                            "updated"
+                        };
+                        return Err(AgentOsError::SyncConflict(format!(
+                            "file {kind} by sync was modified afterwards: {} (re-run rollback with --force to discard post-sync edits)",
+                            target.display()
+                        )));
+                    }
+                } else if !entry.was_created {
                     return Err(AgentOsError::SyncConflict(format!(
-                        "file {kind} by sync was modified afterwards: {} (re-run rollback with --force to discard post-sync edits)",
+                        "file updated by sync was deleted afterwards: {} (re-run rollback with --force to restore from backup)",
                         target.display()
                     )));
                 }
-            } else if !entry.was_created {
-                return Err(AgentOsError::SyncConflict(format!(
-                    "file updated by sync was deleted afterwards: {} (re-run rollback with --force to restore from backup)",
-                    target.display()
-                )));
             }
         }
 
@@ -939,7 +1176,7 @@ fn rollback_sync_internal(
         }
     }
 
-    revert_manifest_entries(store, &entries, on_entry)?;
+    revert_manifest_entries(paths, store, &entries, on_entry)?;
     store.delete_backup_record(&id)?;
     let _ = store.delete_sync_transaction(&id);
     let bdir = paths.backups_dir().join(&id);
@@ -950,6 +1187,7 @@ fn rollback_sync_internal(
 }
 
 fn revert_manifest_entries(
+    paths: &AgentOsPaths,
     store: &StateStore,
     entries: &[BackupManifestEntry],
     mut on_entry: Option<RollbackEntryHook<'_>>,
@@ -959,7 +1197,8 @@ fn revert_manifest_entries(
             cb(rev_idx, entry)?;
         }
         let target = Path::new(&entry.target_path);
-        ensure_not_symlink(target)?;
+        ensure_target_in_scope(paths, target)?;
+        ensure_target_path_safe(paths, target)?;
         if entry.was_created {
             if target.exists() {
                 std::fs::remove_file(target)?;
@@ -1567,5 +1806,174 @@ mod tests {
         ]);
         let err = plan_sync(&paths, &store, true).unwrap_err();
         assert!(matches!(err, AgentOsError::SecurityViolation(_)));
+    }
+
+    #[test]
+    fn corrupt_disk_journal_returns_explicit_validation_error() {
+        let (_tmp, paths, store) = setup_demo_env(&[]);
+        let bdir = paths.backups_dir().join("sync-corrupt");
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("journal.json"), "{ not valid json").unwrap();
+
+        let err = list_interrupted_syncs(&paths, &store).unwrap_err();
+        assert!(matches!(err, AgentOsError::Validation(_)));
+    }
+
+    #[test]
+    fn fault_between_sqlite_commit_and_disk_commit_not_recovered_as_incomplete() {
+        let (_tmp, paths, store) = setup_demo_env(&[(
+            "skills/global/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: A.\n---\n# Alpha v1\n",
+        )]);
+        let plan = plan_sync(&paths, &store, true).unwrap();
+        let mut fail_disk_commit = || -> Result<()> {
+            Err(AgentOsError::Runtime(
+                "injected crash before disk commit".into(),
+            ))
+        };
+
+        let err = apply_sync_internal(
+            &paths,
+            &store,
+            &plan,
+            false,
+            SyncFaultHooks {
+                before_disk_commit: Some(&mut fail_disk_commit),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("injected crash before disk commit"));
+
+        // Because SQLite already persisted Committed + backup manifest, reconciliation MUST NOT
+        // treat this transaction as incomplete or revert it.
+        assert!(list_interrupted_syncs(&paths, &store).unwrap().is_empty());
+        assert!(paths
+            .target_home
+            .join(".agents/skills/alpha/SKILL.md")
+            .is_file());
+    }
+
+    #[test]
+    fn recovery_protects_external_user_modifications_unless_forced() {
+        let (_tmp, paths, store) = setup_demo_env(&[(
+            "skills/global/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: A.\n---\n# Alpha v2\n",
+        )]);
+        let dest = paths.target_home.join(".agents/skills/alpha/SKILL.md");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, "original").unwrap();
+
+        let plan = plan_sync(&paths, &store, true).unwrap();
+        let err = apply_sync_internal(
+            &paths,
+            &store,
+            &plan,
+            true,
+            SyncFaultHooks {
+                simulate_crash_after_write_idx: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated_crash"));
+
+        // User edits the target file externally after the interrupted sync.
+        std::fs::write(&dest, "user external edit").unwrap();
+
+        // Recovery without --force MUST fail and preserve the user's file and backups.
+        let rec_err = recover_interrupted_sync(&paths, &store, None).unwrap_err();
+        assert!(
+            rec_err.to_string().contains("SyncConflict")
+                || rec_err.to_string().contains("modified externally")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "user external edit"
+        );
+        assert!(!list_interrupted_syncs(&paths, &store).unwrap().is_empty());
+
+        // Recovery with force=true restores the original backup.
+        let rec_ok = recover_interrupted_sync_with_options(&paths, &store, None, true).unwrap();
+        assert_eq!(rec_ok.restored_entries, 1);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "original");
+    }
+
+    #[test]
+    fn partial_recovery_and_partial_rollback_are_idempotently_resumable_without_force() {
+        let (_tmp, paths, store) = setup_demo_env(&[
+            (
+                "skills/global/alpha/SKILL.md",
+                "---\nname: alpha\ndescription: A.\n---\n# Alpha v2\n",
+            ),
+            (
+                "skills/global/beta/SKILL.md",
+                "---\nname: beta\ndescription: B.\n---\n# Beta v2\n",
+            ),
+        ]);
+        let alpha_dest = paths.target_home.join(".agents/skills/alpha/SKILL.md");
+        let beta_dest = paths.target_home.join(".agents/skills/beta/SKILL.md");
+        std::fs::create_dir_all(alpha_dest.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(beta_dest.parent().unwrap()).unwrap();
+        std::fs::write(&alpha_dest, "alpha orig").unwrap();
+        std::fs::write(&beta_dest, "beta orig").unwrap();
+
+        let plan = plan_sync(&paths, &store, true).unwrap();
+        let res = apply_sync(&paths, &store, &plan, true).unwrap();
+        let bid = res.backup_id.as_deref().unwrap();
+
+        // Fail rollback on the second entry (after beta was already reverted).
+        let mut calls = 0usize;
+        let mut fail_second = |_i: usize, _e: &BackupManifestEntry| -> Result<()> {
+            calls += 1;
+            if calls == 2 {
+                return Err(AgentOsError::Runtime(
+                    "injected mid-rollback failure".into(),
+                ));
+            }
+            Ok(())
+        };
+        assert!(
+            rollback_sync_internal(&paths, &store, Some(bid), false, Some(&mut fail_second))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&beta_dest).unwrap(), "beta orig");
+
+        // Re-running rollback WITHOUT --force must succeed idempotently.
+        rollback_sync(&paths, &store, Some(bid)).unwrap();
+        assert_eq!(std::fs::read_to_string(&alpha_dest).unwrap(), "alpha orig");
+        assert!(std::fs::read_to_string(&beta_dest).unwrap() == "beta orig");
+    }
+
+    #[test]
+    fn sync_produces_no_orphan_commandcode_file_and_syncs_omp_overlay() {
+        let (_tmp, paths, store) = setup_demo_env(&[
+            ("instructions/global.md", "# AgentOS Global\n"),
+            (
+                "adapters/omp/adapter.toml",
+                include_str!("../../../adapters/omp/adapter.toml"),
+            ),
+            (
+                "adapters/omp/minimal-config.yml",
+                include_str!("../../../adapters/omp/minimal-config.yml"),
+            ),
+            (
+                "adapters/commandcode/adapter.toml",
+                include_str!("../../../adapters/commandcode/adapter.toml"),
+            ),
+        ]);
+        let plan = plan_sync(&paths, &store, false).unwrap();
+        apply_sync(&paths, &store, &plan, false).unwrap();
+
+        assert!(paths
+            .agentos_home
+            .join("adapters/omp/minimal-config.yml")
+            .is_file());
+        assert!(!paths
+            .agentos_home
+            .join("adapters/commandcode/instructions.md")
+            .exists());
     }
 }

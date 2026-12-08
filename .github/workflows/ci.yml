@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -45,13 +45,18 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Bootstrap dry-run smoke test (isolated temp home)
+      - name: Bootstrap smoke test (isolated temp home)
         shell: bash
         run: |
+          TMP_USER_HOME="$(mktemp -d)"
           TMP_HOME="$(mktemp -d)"
           TMP_TARGET="$(mktemp -d)"
+          trap 'rm -rf "$TMP_USER_HOME" "$TMP_HOME" "$TMP_TARGET"' EXIT
+          export HOME="$TMP_USER_HOME"
+          export USERPROFILE="$TMP_USER_HOME"
           export AGENTOS_HOME="$TMP_HOME"
           export AGENTOS_TARGET_HOME="$TMP_TARGET"
           ./target/release/agentos --repo . install
           ./target/release/agentos --repo . sync --dry-run
-          rm -rf "$TMP_HOME" "$TMP_TARGET"
+          ./target/release/agentos --repo . sync --apply
+          ./target/release/agentos --repo . rollback

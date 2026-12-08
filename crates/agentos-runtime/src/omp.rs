@@ -16,6 +16,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
 const MAX_STDERR_BUFFER_BYTES: usize = 8 * 1024;
+pub const OMP_READ_ONLY_TOOLS: &[&str] = &["read", "grep", "glob"];
 
 #[derive(Debug, Error)]
 pub enum OmpError {
@@ -45,6 +46,9 @@ pub enum OmpError {
 
     #[error("omp operation cancelled")]
     Cancelled,
+
+    #[error("omp execution policy violation: {0}")]
+    PolicyViolation(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +64,105 @@ pub struct OmpLaunchConfig {
     pub max_cost: Option<f64>,
     pub minimal_flags: bool,
     pub no_session: bool,
+    pub read_only: bool,
+    pub allowed_tools: Option<Vec<String>>,
+    pub approval_mode: Option<String>,
+    pub no_pty: bool,
+}
+
+/// Validates and builds CLI arguments for `omp --mode rpc` while enforcing `read_only`
+/// tool restrictions and ensuring `--minimal` never disables policy rules.
+pub fn build_omp_args(config: &OmpLaunchConfig) -> Result<Vec<String>, OmpError> {
+    let mut args = vec![
+        "--mode".to_string(),
+        "rpc".to_string(),
+        "--no-ui".to_string(),
+    ];
+
+    if let Some(cfg) = &config.minimal_config {
+        args.push("--config".to_string());
+        args.push(cfg.to_string_lossy().to_string());
+    }
+    if let Some(sid) = &config.session_id {
+        args.push("--session-id".to_string());
+        args.push(sid.clone());
+    }
+    if let Some(sdir) = &config.session_dir {
+        args.push("--session-dir".to_string());
+        args.push(sdir.to_string_lossy().to_string());
+    }
+    if let Some(model) = &config.model {
+        args.push("--model".to_string());
+        args.push(model.clone());
+    }
+    if let Some(thinking) = &config.thinking {
+        args.push("--thinking".to_string());
+        args.push(thinking.clone());
+    }
+    if let Some(max_time) = &config.max_time {
+        args.push("--max-time".to_string());
+        args.push(max_time.clone());
+    }
+    if let Some(max_cost) = config.max_cost {
+        args.push("--max-cost".to_string());
+        args.push(max_cost.to_string());
+    }
+    if config.minimal_flags {
+        // Deliberately omit `--no-rules` so `--minimal` never disables policy rules.
+        args.extend([
+            "--no-lsp".to_string(),
+            "--no-extensions".to_string(),
+            "--no-title".to_string(),
+        ]);
+    }
+    if config.no_session {
+        args.push("--no-session".to_string());
+    }
+
+    if config.read_only {
+        let allowed: Vec<String> = match &config.allowed_tools {
+            Some(list) => list.clone(),
+            None => OMP_READ_ONLY_TOOLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        };
+        if allowed.is_empty() {
+            return Err(OmpError::PolicyViolation(
+                "read-only OMP execution requires a non-empty read-only tool allowlist".into(),
+            ));
+        }
+        for tool in &allowed {
+            if !OMP_READ_ONLY_TOOLS.contains(&tool.as_str()) {
+                return Err(OmpError::PolicyViolation(format!(
+                    "tool '{tool}' is not permitted in read-only OMP mode"
+                )));
+            }
+        }
+        // Placed after `--config` so CLI flags override `tools.approvalMode` in minimal-config.yml.
+        args.push("--no-tools".to_string());
+        args.push("--tools".to_string());
+        args.push(allowed.join(","));
+        args.push("--no-pty".to_string());
+        args.push("--approval-mode".to_string());
+        args.push("always-ask".to_string());
+    } else {
+        if let Some(tools) = &config.allowed_tools {
+            if !tools.is_empty() {
+                args.push("--tools".to_string());
+                args.push(tools.join(","));
+            }
+        }
+        if config.no_pty {
+            args.push("--no-pty".to_string());
+        }
+        if let Some(mode) = &config.approval_mode {
+            args.push("--approval-mode".to_string());
+            args.push(mode.clone());
+        }
+    }
+
+    Ok(args)
 }
 
 #[derive(Debug, Clone)]
@@ -237,37 +340,11 @@ impl OmpRpcClient {
             None => find_omp_binary().ok_or(OmpError::BinaryNotFound)?,
         };
 
+        let launch_args = build_omp_args(config)?;
         let mut cmd = Command::new(bin);
-        cmd.args(["--mode", "rpc", "--no-ui"]);
+        cmd.args(&launch_args);
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
-        }
-        if let Some(cfg) = &config.minimal_config {
-            cmd.arg("--config").arg(cfg);
-        }
-        if let Some(sid) = &config.session_id {
-            cmd.args(["--session-id", sid]);
-        }
-        if let Some(sdir) = &config.session_dir {
-            cmd.arg("--session-dir").arg(sdir);
-        }
-        if let Some(model) = &config.model {
-            cmd.args(["--model", model]);
-        }
-        if let Some(thinking) = &config.thinking {
-            cmd.args(["--thinking", thinking]);
-        }
-        if let Some(max_time) = &config.max_time {
-            cmd.args(["--max-time", max_time]);
-        }
-        if let Some(max_cost) = config.max_cost {
-            cmd.args(["--max-cost", &max_cost.to_string()]);
-        }
-        if config.minimal_flags {
-            cmd.args(["--no-lsp", "--no-extensions", "--no-rules", "--no-title"]);
-        }
-        if config.no_session {
-            cmd.arg("--no-session");
         }
 
         configure_process_group(&mut cmd);
@@ -344,7 +421,28 @@ impl OmpRpcClient {
             }
         }
 
+        if config.read_only {
+            if let Err(err) = client
+                .verify_tool_policy(true, config.allowed_tools.as_deref())
+                .await
+            {
+                kill_process_tree(&mut client.child).await;
+                return Err(err);
+            }
+        }
+
         Ok(client)
+    }
+
+    /// Queries `get_state` and verifies that active `dumpTools` comply with the execution policy
+    /// before any prompt is sent.
+    pub async fn verify_tool_policy(
+        &mut self,
+        read_only: bool,
+        allowed_tools: Option<&[String]>,
+    ) -> Result<Vec<String>, OmpError> {
+        let state = self.get_state().await?;
+        validate_dump_tools_policy(&state, read_only, allowed_tools)
     }
 
     async fn wait_for_ready(&mut self, timeout: Duration) -> Result<(), OmpError> {
@@ -915,4 +1013,133 @@ fn extract_assistant_text(msg: &Value) -> Option<String> {
         }
     }
     Some(buf)
+}
+
+/// Validates `get_state` response's `data.dumpTools` against `read_only` and `allowed_tools`.
+pub fn validate_dump_tools_policy(
+    state_response: &Value,
+    read_only: bool,
+    allowed_tools: Option<&[String]>,
+) -> Result<Vec<String>, OmpError> {
+    let tools_arr = state_response
+        .pointer("/data/dumpTools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            OmpError::PolicyViolation(
+                "OMP get_state response missing data.dumpTools; cannot verify tool restrictions"
+                    .into(),
+            )
+        })?;
+
+    let mut active_tools = Vec::with_capacity(tools_arr.len());
+    for entry in tools_arr {
+        if let Some(name) = entry.get("name").and_then(Value::as_str) {
+            active_tools.push(name.to_string());
+        }
+    }
+
+    if read_only {
+        let allowlist: HashSet<&str> = match allowed_tools {
+            Some(list) => list.iter().map(String::as_str).collect(),
+            None => OMP_READ_ONLY_TOOLS.iter().copied().collect(),
+        };
+        if allowlist.is_empty() || allowlist.iter().any(|t| !OMP_READ_ONLY_TOOLS.contains(t)) {
+            return Err(OmpError::PolicyViolation(
+                "invalid read-only tool allowlist".into(),
+            ));
+        }
+        let disallowed: Vec<&str> = active_tools
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !allowlist.contains(name))
+            .collect();
+        if !disallowed.is_empty() {
+            return Err(OmpError::PolicyViolation(format!(
+                "read-only policy violated: OMP exposed disallowed tool(s): {}",
+                disallowed.join(", ")
+            )));
+        }
+    }
+
+    Ok(active_tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_omp_args_enforces_read_only_and_keeps_rules_under_minimal() {
+        let cfg = OmpLaunchConfig {
+            minimal_config: Some(PathBuf::from("adapters/omp/minimal-config.yml")),
+            minimal_flags: true,
+            read_only: true,
+            ..Default::default()
+        };
+        let args = build_omp_args(&cfg).unwrap();
+        assert!(args.contains(&"--no-tools".to_string()));
+        assert!(args.contains(&"--no-pty".to_string()));
+        assert!(!args.contains(&"--no-rules".to_string()));
+        let tools_idx = args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(args[tools_idx + 1], "read,grep,glob");
+        let mode_idx = args.iter().position(|a| a == "--approval-mode").unwrap();
+        assert_eq!(args[mode_idx + 1], "always-ask");
+        let cfg_idx = args.iter().position(|a| a == "--config").unwrap();
+        assert!(mode_idx > cfg_idx);
+    }
+
+    #[test]
+    fn build_omp_args_rejects_write_tools_in_read_only_mode() {
+        let cfg = OmpLaunchConfig {
+            read_only: true,
+            allowed_tools: Some(vec!["read".into(), "write".into()]),
+            ..Default::default()
+        };
+        let err = build_omp_args(&cfg).unwrap_err();
+        assert!(matches!(err, OmpError::PolicyViolation(_)));
+    }
+
+    #[test]
+    fn validate_dump_tools_policy_rejects_mutating_tools_for_reviewer() {
+        let state = json!({
+            "type": "response",
+            "command": "get_state",
+            "success": true,
+            "data": {
+                "dumpTools": [
+                    { "name": "read" },
+                    { "name": "grep" },
+                    { "name": "write" },
+                    { "name": "bash" }
+                ]
+            }
+        });
+        let err = validate_dump_tools_policy(&state, true, None).unwrap_err();
+        assert!(matches!(err, OmpError::PolicyViolation(_)));
+        assert!(err.to_string().contains("write"));
+    }
+
+    #[tokio::test]
+    async fn live_omp_read_only_exposes_only_read_grep_glob() {
+        if find_omp_binary().is_none() {
+            return;
+        }
+        let cfg = OmpLaunchConfig {
+            minimal_flags: true,
+            no_session: true,
+            read_only: true,
+            ..Default::default()
+        };
+        let mut client = OmpRpcClient::spawn(&cfg, Duration::from_secs(20))
+            .await
+            .unwrap();
+        let active = client.verify_tool_policy(true, None).await.unwrap();
+        assert!(active
+            .iter()
+            .all(|t| OMP_READ_ONLY_TOOLS.contains(&t.as_str())));
+        assert!(!active
+            .iter()
+            .any(|t| matches!(t.as_str(), "write" | "edit" | "bash" | "eval")));
+        client.shutdown().await.unwrap();
+    }
 }

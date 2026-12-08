@@ -14,7 +14,7 @@
 ## Next Milestone (v0.2 Roadmap — see [`docs/roadmap-v0.2.md`](roadmap-v0.2.md))
 - `agentos orchestrate` (automated multi-worker Git worktree task DAG enforcing WIP <= 2 and disjoint file ownership).
 - Dynamic loading of `adapters/*/adapter.toml` and `workflows/*.toml`.
-- Live macOS Apple Silicon CI verification (`macos-14` runner) and selective evaluation of native `omp-diff`/`omp-xfs` crates.
+- Live macOS Apple Silicon CI verification (`macos-15` runner) and selective evaluation of native `omp-diff`/`omp-xfs` crates.
 - `agentos workers list|stop`, `agentos sessions inspect`, and optional `agentos-tui` (`ratatui`).
 
 ## Known Limitations

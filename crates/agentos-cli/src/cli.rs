@@ -272,9 +272,12 @@ pub struct RunArgs {
     /// Client wait timeout in seconds (defaults to profile budget)
     #[arg(long)]
     pub timeout: Option<u64>,
-    /// Runtime to execute with
-    #[arg(long, value_enum, default_value_t = RunRuntime::Omp)]
-    pub runtime: RunRuntime,
+    /// Runtime to execute with (defaults to deterministic router selection)
+    #[arg(long, value_enum)]
+    pub runtime: Option<RunRuntime>,
+    /// Engineering role for deterministic routing (worker, planner, reviewer, explorer, orchestrator)
+    #[arg(long, default_value = "worker")]
+    pub role: String,
     /// Restrict workspace writes (read-only sandbox/permission mode)
     #[arg(long)]
     pub read_only: bool,

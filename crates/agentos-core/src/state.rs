@@ -588,6 +588,30 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Lists all sync transactions (including `committed` and `rolled_back`) for journal reconciliation.
+    pub fn list_all_sync_transactions(&self) -> Result<Vec<SyncTransactionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, status, backup_dir, journal_json, created_at, updated_at
+             FROM sync_transactions
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncTransactionRecord {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                backup_dir: r.get(2)?,
+                journal_json: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn delete_sync_transaction(&self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM sync_transactions WHERE id = ?1", params![id])?;
